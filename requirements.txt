@@ -1,0 +1,38 @@
+# Web Server
+fastapi==0.115.0
+uvicorn==0.44.0
+gunicorn==23.0.0
+python-multipart==0.0.26
+python-dotenv==1.2.2
+
+# Database & AI
+sqlalchemy==2.0.23
+asyncpg==0.29.0
+psycopg2-binary==2.9.9
+alembic==1.13.1
+pgvector==0.3.5
+groq==1.2.0
+
+# Security
+pwdlib==0.3.0
+argon2-cffi==25.1.0
+python-jose==3.3.0
+pydantic-settings==2.13.1
+email-validator==2.3.0
+
+# Document Tools (for RAG)
+PyPDF2==3.0.1
+python-docx==1.1.0
+tiktoken==0.5.2
+langchain-text-splitters>=0.0.1
+numpy>=1.24.0
+sentence-transformers>=2.2.2
+
+# Integrations
+GitPython==3.1.40
+PyGithub==2.1.1
+requests==2.33.1
+
+# Others
+python-json-logger==2.0.7
+validators>=0.22.0
