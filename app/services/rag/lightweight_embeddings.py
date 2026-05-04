@@ -20,14 +20,11 @@ class LightweightEmbeddings:
     def __new__(cls):
         if cls._instance is None:
             cls._instance = super(LightweightEmbeddings, cls).__new__(cls)
-
-            # Load model once
-            cls._instance._model = SentenceTransformer(
-                "sentence-transformers/all-MiniLM-L6-v2"
-            )
-
-            # IMPORTANT: dimension is now 384 (not 1536)
-            cls._instance.dimension = 384
+            model_name = "BAAI/bge-large-en-v1.5"
+            print(f"Loading embedding model: {model_name}...")
+            cls._instance._model = SentenceTransformer(model_name)
+            # The dimension for bge-large is 1024
+            cls._instance.dimension = 1024
 
         return cls._instance
 

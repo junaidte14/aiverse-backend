@@ -1,14 +1,88 @@
 """
-RAG Service Layer
-Orchestrates document splitting and Groq-based vector storage.
+Enhanced RAG Service with Real-Time Progress Tracking
+Production-ready with SSE support and proper async handling
 """
 
 import uuid
-from typing import List, Dict, Any, Optional
+import asyncio
+from typing import List, Dict, Any, Optional, AsyncGenerator
+from datetime import datetime
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from app.services.rag.vector_store import VectorStoreService
 from app.services.rag.document_processor import DocumentProcessor
-from app.core.config import settings
+from app.services.ai.unified_service import UnifiedAIService
+
+
+class ProgressTracker:
+    """Thread-safe progress tracking for RAG operations"""
+
+    def __init__(self):
+        self._operations: Dict[str, Dict[str, Any]] = {}
+        self._lock = asyncio.Lock()
+
+    async def start_operation(
+        self, operation_id: str, total_steps: int, description: str
+    ):
+        """Initialize a new operation"""
+        async with self._lock:
+            self._operations[operation_id] = {
+                "id": operation_id,
+                "description": description,
+                "total_steps": total_steps,
+                "current_step": 0,
+                "status": "running",
+                "messages": [],
+                "started_at": datetime.utcnow().isoformat(),
+                "completed_at": None,
+                "error": None,
+            }
+
+    async def update_progress(
+        self,
+        operation_id: str,
+        step: int,
+        message: str,
+        data: Optional[Dict[str, Any]] = None,
+    ):
+        """Update operation progress"""
+        async with self._lock:
+            if operation_id in self._operations:
+                op = self._operations[operation_id]
+                op["current_step"] = step
+                op["messages"].append(
+                    {
+                        "timestamp": datetime.utcnow().isoformat(),
+                        "message": message,
+                        "data": data or {},
+                    }
+                )
+
+    async def complete_operation(
+        self, operation_id: str, success: bool = True, error: str = None
+    ):
+        """Mark operation as complete"""
+        async with self._lock:
+            if operation_id in self._operations:
+                op = self._operations[operation_id]
+                op["status"] = "completed" if success else "failed"
+                op["completed_at"] = datetime.utcnow().isoformat()
+                if error:
+                    op["error"] = error
+
+    async def get_operation(self, operation_id: str) -> Optional[Dict[str, Any]]:
+        """Get operation status"""
+        async with self._lock:
+            return self._operations.get(operation_id)
+
+    async def cleanup_operation(self, operation_id: str, delay: int = 300):
+        """Remove operation after delay (5 minutes default)"""
+        await asyncio.sleep(delay)
+        async with self._lock:
+            self._operations.pop(operation_id, None)
+
+
+# Global progress tracker instance
+progress_tracker = ProgressTracker()
 
 
 class RAGService:
@@ -18,6 +92,7 @@ class RAGService:
         self.collection_name = collection_name
         self.vector_store = VectorStoreService()
         self.processor = DocumentProcessor()
+        self.ai_service = UnifiedAIService(db, user)
 
         # Initialize text splitter for direct text processing
         self.text_splitter = RecursiveCharacterTextSplitter(
@@ -26,32 +101,112 @@ class RAGService:
             separators=["\n\n", "\n", ". ", " ", ""],
         )
 
-    async def process_and_store_document(
-        self, content: str, collection_name: str, metadata: Dict[str, Any], db_session
+    async def process_and_store_document_with_progress(
+        self,
+        content: str,
+        collection_name: str,
+        metadata: Dict[str, Any],
+        db_session,
+        operation_id: str,
     ) -> bool:
         """
-        Splits text and stores it using cloud embeddings.
+        Process and store document with real-time progress updates.
         """
         try:
-            # 1. Split text into chunks
+            # Step 1: Text splitting
+            await progress_tracker.update_progress(
+                operation_id,
+                1,
+                f"Splitting document into chunks...",
+                {"collection": collection_name},
+            )
+
             chunks = self.text_splitter.split_text(content)
 
-            # 2. Prepare IDs and duplicate metadata for each chunk
+            await progress_tracker.update_progress(
+                operation_id,
+                2,
+                f"Created {len(chunks)} chunks",
+                {"chunk_count": len(chunks)},
+            )
+
+            # Step 2: Prepare for storage
             ids = [str(uuid.uuid4()) for _ in chunks]
             metadatas = [metadata.copy() for _ in chunks]
 
-            # 3. Store in pgvector (triggers Groq API call)
-            await self.vector_store.add_documents(
+            # Step 3: Store with progress
+            await progress_tracker.update_progress(
+                operation_id,
+                3,
+                f"Storing {len(chunks)} chunks in vector database...",
+                {"chunk_count": len(chunks)},
+            )
+
+            await self.vector_store.add_documents_with_progress(
                 collection_name=collection_name,
                 documents=chunks,
                 metadatas=metadatas,
                 ids=ids,
                 db_session=db_session,
+                operation_id=operation_id,
             )
+
+            await progress_tracker.update_progress(
+                operation_id,
+                4,
+                f"Successfully stored {len(chunks)} chunks",
+                {"chunk_count": len(chunks), "status": "success"},
+            )
+
             return True
+
         except Exception as e:
-            print(f"RAG Processing Error: {e}")
-            return False
+            await progress_tracker.update_progress(
+                operation_id,
+                -1,
+                f"Error: {str(e)}",
+                {"error": str(e), "status": "error"},
+            )
+            raise
+
+    async def search_documents(
+        self, query: str, n_results: int = 5, filters: Optional[Dict[str, Any]] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Search for relevant documents
+
+        Args:
+            query: Search query
+            n_results: Number of results
+            filters: Metadata filters
+
+        Returns:
+            List of relevant documents with metadata
+        """
+        results = await self.vector_store.search(
+            collection_name=self.collection_name,
+            query=query,
+            n_results=n_results,
+            where=filters,
+            db_session=self.db,
+        )
+
+        documents = []
+        if results["documents"] and results["documents"][0]:
+            for i, doc in enumerate(results["documents"][0]):
+                documents.append(
+                    {
+                        "content": doc,
+                        "metadata": (
+                            results["metadatas"][0][i] if results["metadatas"] else {}
+                        ),
+                        "distance": (
+                            results["distances"][0][i] if results["distances"] else 0
+                        ),
+                    }
+                )
+
+        return documents
 
     async def query(
         self,
@@ -60,143 +215,125 @@ class RAGService:
         model: str = "llama-3.3-70b-versatile",
         n_context_docs: int = 5,
         include_sources: bool = True,
-        temperature: float = 0.7,
-        max_tokens: int = 1000,
+        temperature: float = 0.5,
+        max_tokens: int = 1500,
     ) -> Dict[str, Any]:
         """
-        Execute RAG query: retrieve context and generate answer using LLM.
+        Execute RAG query with improved structured prompting.
         """
+        # 1. Retrieve relevant documents
+        relevant_docs = await self.search_documents(question, n_results=n_context_docs)
+
+        if not relevant_docs:
+            return {
+                "answer": "I couldn't find any relevant information in the knowledge base to answer your question.",
+                "sources": [],
+                "context_used": False,
+            }
+
+        context = self._build_context(relevant_docs)
+        system_prompt = self._build_system_prompt()
+        user_prompt = self._build_user_prompt(question, context)
+
+        # 3. Get LLM response
+        from app.services.ai.base_provider import ChatMessage
+
+        messages = [
+            ChatMessage(role="system", content=system_prompt),
+            ChatMessage(role="user", content=user_prompt),
+        ]
+
         try:
-            # 1. Retrieve relevant context from vector store
-            context_result = await self.query_context(
-                query=question,
-                collection_name=self.collection_name,
-                db_session=self.db,
-                n_results=n_context_docs,
-            )
-
-            # 2. Check if context was found
-            context_used = bool(context_result.strip())
-
-            # 3. Build prompt with context
-            if context_used:
-                prompt = f"""Answer the following question using the provided context. If the context doesn't contain relevant information, say so.
-
-Context:
-{context_result}
-
-Question: {question}
-
-Answer:"""
-            else:
-                prompt = f"""Answer the following question based on your knowledge:
-
-Question: {question}
-
-Answer:"""
-
-            # 4. Generate answer using the specified provider
-            answer = await self._generate_answer(
-                prompt=prompt,
+            response = await self.ai_service.chat(
                 provider=provider,
                 model=model,
+                messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
 
-            # 5. Prepare response
-            response = {
-                "answer": answer,
-                "context_used": context_used,
+            # 4. Format response
+            result = {
+                "answer": response.content,
+                "context_used": True,
+                "tokens_used": response.tokens_used,
+                "cost": response.cost,
             }
 
-            # 6. Include sources if requested
-            if include_sources and context_used:
-                search_results = await self.vector_store.search(
-                    collection_name=self.collection_name,
-                    query=question,
-                    n_results=n_context_docs,
-                    db_session=self.db,
-                )
+            if include_sources:
+                result["sources"] = self._format_sources(relevant_docs)
 
-                sources = []
-                if search_results.get("metadatas") and search_results["metadatas"][0]:
-                    for metadata in search_results["metadatas"][0]:
-                        sources.append(
-                            {
-                                "filename": metadata.get("filename", "Unknown"),
-                                "source": metadata.get("source", "Unknown"),
-                                "chunk_index": metadata.get("chunk_index", 0),
-                            }
-                        )
-                response["sources"] = sources
-
-            return response
+            return result
 
         except Exception as e:
-            print(f"RAG Query Error: {e}")
             return {
-                "answer": f"Error processing query: {str(e)}",
+                "answer": f"⚠️ Error generating response: {str(e)}",
                 "context_used": False,
                 "sources": [],
             }
 
-    async def _generate_answer(
-        self,
-        prompt: str,
-        provider: str,
-        model: str,
-        temperature: float,
-        max_tokens: int,
-    ) -> str:
-        """
-        Generate answer using the specified LLM provider.
-        """
-        if provider == "groq":
-            return await self._generate_with_groq(
-                prompt, model, temperature, max_tokens
+    def _build_context(self, documents: List[Dict[str, Any]]) -> str:
+        """Build context string from documents"""
+        context_parts = []
+
+        for i, doc in enumerate(documents, 1):
+            source = doc["metadata"].get("source", "Unknown")
+            content = doc["content"]
+
+            context_parts.append(f"[Source {i}: {source}]\n{content}\n")
+
+        return "\n".join(context_parts)
+
+    def _build_system_prompt(self) -> str:
+        return """You are a technical expert. Format your responses for high scannability:
+
+    1. Use clear H3 headers for different sections.
+    2. Use bullet points for lists of features or benefits.
+    3. Keep paragraphs short (2-3 sentences) to create a 'line-spaced' effect.
+    4. Use **bolding** for technical terms like "theme.json" or "FSE".
+    5. ALWAYS cite sources as [N] at the end of the relevant sentence.
+
+    Structure your answer logically: Overview -> Key Technical Details -> Installation/Usage (if needed/asked/required) -> Summary."""
+
+    def _build_user_prompt(self, question: str, context: str) -> str:
+        """Build user prompt with question and context"""
+        return f"""Context Documents:
+{context}
+
+Question: {question}
+
+Please answer the question based on the context provided above. If you reference specific information, cite the source number."""
+
+    def _build_user_prompt(self, question: str, context: str) -> str:
+        """Structured user prompt to enforce context adherence"""
+        return f"""Below are several context documents provided to assist you. 
+
+### CONTEXT DOCUMENTS:
+{context}
+
+### USER QUESTION:
+{question}
+
+---
+Please provide a detailed technical answer based ONLY on the context above. If you use information from a specific document, cite it as [index]."""
+
+    def _format_sources(self, documents: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+        """Format sources for response"""
+        sources = []
+
+        for i, doc in enumerate(documents, 1):
+            metadata = doc["metadata"]
+            sources.append(
+                {
+                    "source_number": i,
+                    "filename": metadata.get("filename", "Unknown"),
+                    "source": metadata.get("source", "Unknown"),
+                    "chunk_index": metadata.get("chunk_index", 0),
+                    "distance": round(doc.get("distance", 0), 4),
+                }
             )
-        else:
-            raise ValueError(f"Unsupported provider: {provider}")
 
-    async def _generate_with_groq(
-        self, prompt: str, model: str, temperature: float, max_tokens: int
-    ) -> str:
-        """Generate answer using Groq API."""
-        import os
-        from groq import AsyncGroq
-
-        client = AsyncGroq(api_key=settings.GROQ_API_KEY)
-
-        response = await client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
-
-        return response.choices[0].message.content
-
-    async def query_context(
-        self, query: str, collection_name: str, db_session, n_results: int = 3
-    ) -> str:
-        """
-        Retrieves relevant context for the LLM prompt.
-        """
-        results = await self.vector_store.search(
-            collection_name=collection_name,
-            query=query,
-            n_results=n_results,
-            db_session=db_session,
-        )
-
-        # Flatten the results into a single context string
-        docs = results.get("documents", [[]])[0]
-        if not docs:
-            return ""
-
-        context_block = "\n---\n".join(docs)
-        return f"Context from database:\n{context_block}"
+        return sources
 
     async def ingest_file(self, file_path: str) -> int:
         """Process manual upload and save to pgvector."""
@@ -248,7 +385,6 @@ Answer:"""
 
         return len(documents)
 
-    # CHANGE: Make these async and use 'await'
     async def list_all_collections(self) -> List[str]:
         return await self.vector_store.list_collections(db_session=self.db)
 
@@ -262,51 +398,8 @@ Answer:"""
             "status": "active" if count > 0 else "empty",
         }
 
-    def delete_collection(self) -> None:
-        """
-        Delete the current collection.
-        """
-        import asyncio
-
-        asyncio.run(
-            self.vector_store.delete_collection(
-                name=self.collection_name, db_session=self.db
-            )
+    async def delete_collection(self) -> None:
+        """Delete the current collection."""
+        await self.vector_store.delete_collection(
+            name=self.collection_name, db_session=self.db
         )
-
-    def search_documents(self, query: str, n_results: int = 5) -> List[Dict[str, Any]]:
-        """
-        Search for documents without generating an answer.
-        """
-        import asyncio
-
-        results = asyncio.run(
-            self.vector_store.search(
-                collection_name=self.collection_name,
-                query=query,
-                n_results=n_results,
-                db_session=self.db,
-            )
-        )
-
-        # Format results for easy consumption
-        formatted_results = []
-        if results.get("documents") and results["documents"][0]:
-            for i, doc in enumerate(results["documents"][0]):
-                formatted_results.append(
-                    {
-                        "text": doc,
-                        "metadata": (
-                            results["metadatas"][0][i]
-                            if results.get("metadatas")
-                            else {}
-                        ),
-                        "distance": (
-                            results["distances"][0][i]
-                            if results.get("distances")
-                            else None
-                        ),
-                    }
-                )
-
-        return formatted_results

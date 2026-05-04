@@ -1,22 +1,27 @@
 """
-RAG API endpoints
+Enhanced RAG API with Server-Sent Events (SSE) for Real-Time Progress
+Production-ready with proper async session handling
 """
 
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, BackgroundTasks
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from typing import List, Optional
+from typing import List, Optional, AsyncGenerator
 from pydantic import BaseModel
 import os
 import shutil
+import uuid
+import json
+import asyncio
 from pathlib import Path
 
 from app.core.auth_dependencies import get_current_active_user, get_db
 from app.db.models.user import User
-from app.services.rag.rag_service import RAGService
+from app.services.rag.rag_service import RAGService, progress_tracker
 from app.services.conversation_service import ConversationService
-
 from app.services.rag.source_manager import RAGSourceManager
 from app.schemas.rag_source import RAGSourceResponse
+from app.db.session import async_session_maker  # Import your session factory
 
 router = APIRouter(prefix="/rag", tags=["rag"])
 
@@ -91,11 +96,98 @@ class SyncResult(BaseModel):
     """Sync result schema"""
 
     source_id: int
+    operation_id: str
     status: str
     files_processed: Optional[int] = None
     chunks_created: Optional[int] = None
     commit_sha: Optional[str] = None
     error: Optional[str] = None
+
+
+class SyncInitResponse(BaseModel):
+    """Initial sync response"""
+
+    operation_id: str
+    source_id: int
+    message: str
+
+
+# ==================== HELPER FUNCTIONS ====================
+
+
+async def run_sync_operation(source_id: int, user: User, operation_id: str):
+    """
+    Background task for syncing with dedicated DB session.
+    """
+    async with async_session_maker() as db:
+        try:
+            manager = RAGSourceManager(db, user)
+            await manager.sync_source_with_progress(
+                source_id=source_id, operation_id=operation_id, db_session=db
+            )
+            print(f"✅ Sync completed for source {source_id}, operation {operation_id}")
+
+        except Exception as e:
+            print(f"❌ Sync failed for source {source_id}: {str(e)}")
+            import traceback
+
+            traceback.print_exc()
+
+
+async def progress_event_generator(operation_id: str) -> AsyncGenerator[str, None]:
+    """
+    SSE generator that streams progress updates to the client.
+    """
+    last_step = -1
+
+    # Send initial connection message
+    yield f"data: {json.dumps({'type': 'connected', 'operation_id': operation_id})}\n\n"
+
+    while True:
+        operation = await progress_tracker.get_operation(operation_id)
+
+        if not operation:
+            # Operation not found yet, wait
+            await asyncio.sleep(0.5)
+            continue
+
+        # Send new messages
+        if operation["messages"]:
+            for msg in operation["messages"]:
+                if operation["messages"].index(msg) > last_step:
+                    event_data = {
+                        "type": "progress",
+                        "operation_id": operation_id,
+                        "step": operation["current_step"],
+                        "total_steps": operation["total_steps"],
+                        "message": msg["message"],
+                        "data": msg.get("data", {}),
+                        "timestamp": msg["timestamp"],
+                    }
+                    yield f"data: {json.dumps(event_data)}\n\n"
+                    last_step = operation["messages"].index(msg)
+        else:
+            # SEND HEARTBEAT: Keep the connection active during slow tasks
+            # SSE comments start with a colon and are ignored by the client
+            yield ": heartbeat\n\n"
+
+        # Check if operation is complete
+        if operation["status"] in ["completed", "failed"]:
+            final_event = {
+                "type": "complete" if operation["status"] == "completed" else "error",
+                "operation_id": operation_id,
+                "status": operation["status"],
+                "error": operation.get("error"),
+                "completed_at": operation.get("completed_at"),
+            }
+            yield f"data: {json.dumps(final_event)}\n\n"
+
+            # Schedule cleanup
+            asyncio.create_task(progress_tracker.cleanup_operation(operation_id))
+            break
+
+        # Wait before next check
+        await asyncio.sleep(1.0)
 
 
 # ==================== ENDPOINTS ====================
@@ -107,9 +199,7 @@ async def query_rag(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
-    """
-    Execute RAG query with context retrieval and LLM generation.
-    """
+    """Execute RAG query with context retrieval and LLM generation."""
     rag_service = RAGService(
         db=db, user=current_user, collection_name=request.collection_name
     )
@@ -152,9 +242,7 @@ async def query_rag(
         metadata={"sources": result.get("sources", [])},
     )
 
-    # Ensure the conversation ID is returned to the frontend
     result["conversation_id"] = conversation_id
-
     return result
 
 
@@ -165,10 +253,7 @@ async def ingest_file(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
-    """
-    Upload and ingest a single file into the vector store
-    """
-    # Save uploaded file temporarily
+    """Upload and ingest a single file into the vector store"""
     upload_dir = Path("./data/uploads")
     upload_dir.mkdir(parents=True, exist_ok=True)
 
@@ -178,7 +263,6 @@ async def ingest_file(
         with open(file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
 
-        # Ingest file
         rag_service = RAGService(
             db=db, user=current_user, collection_name=collection_name
         )
@@ -193,7 +277,6 @@ async def ingest_file(
         }
 
     finally:
-        # Clean up uploaded file
         if file_path.exists():
             os.remove(file_path)
 
@@ -205,11 +288,7 @@ async def ingest_directory(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
-    """
-    Ingest entire directory into vector store
-
-    This can be a long-running operation, so it runs in the background.
-    """
+    """Ingest entire directory into vector store (background task)"""
     if not os.path.exists(request.directory_path):
         raise HTTPException(status_code=404, detail="Directory not found")
 
@@ -289,11 +368,7 @@ async def search_documents(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
-    """
-    Search for relevant documents without generating an answer
-
-    Useful for debugging or seeing what context would be retrieved
-    """
+    """Search for relevant documents without generating an answer"""
     rag_service = RAGService(db=db, user=current_user, collection_name=collection_name)
 
     results = await rag_service.vector_store.search(
@@ -303,7 +378,6 @@ async def search_documents(
         db_session=db,
     )
 
-    # Format results
     formatted_results = []
     if results.get("documents") and results["documents"][0]:
         for i, doc in enumerate(results["documents"][0]):
@@ -332,18 +406,13 @@ async def add_github_source(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
+    """Add a new GitHub source (does not trigger sync)"""
     manager = RAGSourceManager(db, current_user)
     try:
-        # FIX: Pass the Pydantic model to the manager method
         source = await manager.add_github_source(source_data)
-
-        # FIX: Refresh to ensure the JSONB 'config' and timestamps are loaded[cite: 18]
         await db.refresh(source)
-
-        # FastAPI will now successfully validate using RAGSourceResponse[cite: 11]
         return source
     except Exception as e:
-        # Catching both Metadata errors and DB errors[cite: 11]
         raise HTTPException(status_code=400, detail=f"Source creation failed: {str(e)}")
 
 
@@ -353,11 +422,7 @@ async def list_sources(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
-    """
-    List all RAG sources for the current user
-
-    Optionally filter by collection name
-    """
+    """List all RAG sources for the current user"""
     manager = RAGSourceManager(db, current_user)
     sources = await manager.list_sources(collection_name)
     return sources
@@ -407,7 +472,6 @@ async def update_source(
     if not source:
         raise HTTPException(status_code=404, detail="Source not found")
 
-    # Update fields
     update_dict = update_data.model_dump(exclude_unset=True)
     for field, value in update_dict.items():
         setattr(source, field, value)
@@ -418,35 +482,21 @@ async def update_source(
     return source
 
 
-from app.db.session import AsyncSession  # Import your session factory
-
-
-async def run_background_sync(source_id: int, user: User):
-    """
-    Creates a dedicated DB session for the long-running sync process.
-    """
-    async with AsyncSession() as db:
-        try:
-            # Re-initialize the manager with the NEW background session
-            manager = RAGSourceManager(db, user)
-            await manager.sync_source(source_id)
-            print(f"✅ Background sync completed for source {source_id}")
-        except Exception as e:
-            print(f"❌ Background sync failed for source {source_id}: {str(e)}")
-            # Optional: Update DB status to 'error' here
-
-
-@router.post("/sources/{source_id}/sync", response_model=SyncResult)
+@router.post("/sources/{source_id}/sync", response_model=SyncInitResponse)
 async def sync_source(
     source_id: int,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
-    # Verify source exists using the current request's session
+    """
+    Initiate source sync and return operation ID for progress tracking.
+    Client should then connect to /rag/sources/{source_id}/sync/progress/{operation_id}
+    """
     from app.db.models.rag_source import RAGSource
     from sqlalchemy.future import select
 
+    # Verify source exists
     result = await db.execute(
         select(RAGSource).where(
             RAGSource.id == source_id, RAGSource.user_id == current_user.id
@@ -457,16 +507,44 @@ async def sync_source(
     if not source:
         raise HTTPException(status_code=404, detail="Source not found")
 
-    # Start the background task
-    # Note: We do NOT pass 'manager' here because it's tied to the request's 'db'
-    background_tasks.add_task(run_background_sync, source_id, current_user)
+    # Generate operation ID
+    operation_id = str(uuid.uuid4())
 
-    return SyncResult(
+    # Initialize progress tracker
+    await progress_tracker.start_operation(
+        operation_id=operation_id,
+        total_steps=100,  # We'll use percentage-based progress
+        description=f"Syncing source: {source.display_name}",
+    )
+
+    # Start background sync
+    background_tasks.add_task(run_sync_operation, source_id, current_user, operation_id)
+
+    return SyncInitResponse(
+        operation_id=operation_id,
         source_id=source_id,
-        status="processing",
-        files_processed=0,
-        chunks_created=0,
-        commit_sha=source.last_commit if source else None,
+        message="Sync started. Connect to SSE endpoint for progress updates.",
+    )
+
+
+@router.get("/sources/{source_id}/sync/progress/{operation_id}")
+async def get_sync_progress(
+    source_id: int,
+    operation_id: str,
+    current_user: User = Depends(get_current_active_user),
+):
+    """
+    Server-Sent Events (SSE) endpoint for real-time sync progress.
+    Streams progress updates to the client.
+    """
+    return StreamingResponse(
+        progress_event_generator(operation_id),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",  # Disable nginx buffering
+            "Connection": "keep-alive",
+        },
     )
 
 
@@ -484,3 +562,17 @@ async def delete_source(
         return {"message": "Source deleted successfully"}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/operations/{operation_id}/status")
+async def get_operation_status(
+    operation_id: str,
+    current_user: User = Depends(get_current_active_user),
+):
+    """Get current status of an operation (polling alternative to SSE)"""
+    operation = await progress_tracker.get_operation(operation_id)
+
+    if not operation:
+        raise HTTPException(status_code=404, detail="Operation not found")
+
+    return operation

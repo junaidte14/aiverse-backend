@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy import String, Text, DateTime
 from pgvector.sqlalchemy import Vector
 from datetime import datetime
+import asyncio
 
 
 class Base(DeclarativeBase):
@@ -23,8 +24,7 @@ class DocumentEmbedding(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     collection_name: Mapped[str] = mapped_column(String(255), index=True)
     document: Mapped[str] = mapped_column(Text, nullable=False)
-    # UPDATED: 384 dimensions for sentence-transformers/all-MiniLM-L6-v2
-    embedding: Mapped[Vector] = mapped_column(Vector(384), nullable=False)
+    embedding: Mapped[Vector] = mapped_column(Vector(1024), nullable=False)
     metadata_: Mapped[Dict[str, Any]] = mapped_column(
         "metadata", JSONB, server_default=text("'{}'")
     )
@@ -88,11 +88,12 @@ class PgVectorStore:
 
         print(f"🔄 Generating embeddings for {len(documents)} documents...")
         try:
-            # Generate embeddings (calls sentence-transformers locally)
-            embeddings = self.embedding_function.encode(documents)
-            print(
-                f"✅ Generated {len(embeddings)} embeddings with dimension {embeddings[0].shape if len(embeddings) > 0 else 'N/A'}"
+            # FIX: Run the heavy CPU encoding in a separate thread to avoid blocking the event loop
+            loop = asyncio.get_event_loop()
+            embeddings = await loop.run_in_executor(
+                None, self.embedding_function.encode, documents
             )
+            print(f"✅ Generated {len(embeddings)} embeddings.")
         except Exception as e:
             print(f"❌ Embedding generation failed: {str(e)}")
             raise
@@ -133,8 +134,11 @@ class PgVectorStore:
         if not self.embedding_function:
             raise RuntimeError("Embedding function not initialized")
 
-        # Encodes the query via Cloud API
-        query_embedding = self.embedding_function.encode_single(query).tolist()
+        loop = asyncio.get_event_loop()
+        query_embedding_raw = await loop.run_in_executor(
+            None, self.embedding_function.encode_single, query
+        )
+        query_embedding = query_embedding_raw.tolist()
 
         stmt = select(
             DocumentEmbedding,
