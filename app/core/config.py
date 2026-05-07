@@ -102,6 +102,9 @@ class Settings(BaseSettings):
     EMAILS_FROM_EMAIL: str = "noreply@aiverse.com"
     EMAILS_FROM_NAME: str = "AIVerse"
 
+    HF_TOKEN: str = None
+    GITHUB_TOKEN: str = None
+
     # Pydantic Settings Configuration
     model_config = SettingsConfigDict(
         env_file=os.path.join(BASE_DIR, ".env"),

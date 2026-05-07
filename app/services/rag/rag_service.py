@@ -11,7 +11,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from app.services.rag.vector_store import VectorStoreService
 from app.services.rag.document_processor import DocumentProcessor
 from app.services.ai.unified_service import UnifiedAIService
-
+from app.services.ai.base_provider import ChatMessage
 
 class ProgressTracker:
     """Thread-safe progress tracking for RAG operations"""
@@ -83,7 +83,6 @@ class ProgressTracker:
 
 # Global progress tracker instance
 progress_tracker = ProgressTracker()
-
 
 class RAGService:
     def __init__(self, db, user, collection_name="default"):
@@ -211,6 +210,7 @@ class RAGService:
     async def query(
         self,
         question: str,
+        history: List[ChatMessage] = [],
         provider: str = "groq",
         model: str = "llama-3.3-70b-versatile",
         n_context_docs: int = 5,
@@ -236,10 +236,9 @@ class RAGService:
         user_prompt = self._build_user_prompt(question, context)
 
         # 3. Get LLM response
-        from app.services.ai.base_provider import ChatMessage
-
         messages = [
             ChatMessage(role="system", content=system_prompt),
+            *history,
             ChatMessage(role="user", content=user_prompt),
         ]
 

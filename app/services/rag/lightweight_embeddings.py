@@ -6,6 +6,7 @@ Local Embedding Service (HuggingFace Sentence Transformers)
 from typing import List
 import numpy as np
 from functools import lru_cache
+import os
 from sentence_transformers import SentenceTransformer
 
 
@@ -20,6 +21,10 @@ class LightweightEmbeddings:
     def __new__(cls):
         if cls._instance is None:
             cls._instance = super(LightweightEmbeddings, cls).__new__(cls)
+            from app.core.config import settings
+            if settings.HF_TOKEN:
+                os.environ["HF_TOKEN"] = settings.HF_TOKEN
+                
             model_name = "BAAI/bge-large-en-v1.5"
             print(f"Loading embedding model: {model_name}...")
             cls._instance._model = SentenceTransformer(model_name)

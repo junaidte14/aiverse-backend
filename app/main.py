@@ -23,24 +23,22 @@ from app.middleware.performance_middleware import PerformanceMiddleware
 from app.utils.logger import logger
 from app.db.session import close_db
 from app.db.utils import check_database_connection, get_database_info
+from app.services.rag.lightweight_embeddings import get_embedding_function
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan events"""
-    # Startup
-    logger.info(
-        "Application startup",
-        extra={
-            "app_name": settings.APP_NAME,
-            "version": settings.APP_VERSION,
-            "environment": settings.ENVIRONMENT,
-        },
-    )
 
     print(f"🚀 Starting {settings.APP_NAME} v{settings.APP_VERSION}")
     print(f"📝 Environment: {settings.ENVIRONMENT}")
     print(f"🔧 Debug mode: {settings.DEBUG}")
+
+    # Pre-load Embedding Model (The "Warm-up")
+    print("🧠 Initializing AI models...")
+    # This triggers the LightweightEmbeddings().__new__ logic
+    get_embedding_function() 
+    print("✅ Embedding model loaded and ready")
 
     # Check database connection
     db_connected = await check_database_connection()
@@ -51,9 +49,7 @@ async def lifespan(app: FastAPI):
     else:
         print("❌ Database connection failed!")
 
-    print(f"🔐 JWT Authentication enabled")
     print(f"📚 API Docs: http://{settings.HOST}:{settings.PORT}/docs")
-    print(f"🔑 Use /api/v1/auth/login to authenticate")
 
     yield
 
@@ -113,7 +109,7 @@ def create_application() -> FastAPI:
         CORSMiddleware,
         allow_origins=[
             "http://localhost:3000",
-            "https://aiverse-frontend-k7id.onrender.com",
+            "https://iversana.vercel.app",
         ],
         allow_credentials=True,
         allow_methods=["*"],
