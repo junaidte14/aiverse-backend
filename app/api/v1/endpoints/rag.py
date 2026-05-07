@@ -237,6 +237,7 @@ async def query_rag(
     # 3. EXECUTE RAG QUERY
     result = await rag_service.query(
         question=request.question,
+        collection_override=request.collection_name,
         history=history,
         provider=request.provider,
         model=request.model,

@@ -12,6 +12,7 @@ from app.services.rag.vector_store import VectorStoreService
 from app.services.rag.document_processor import DocumentProcessor
 from app.services.ai.unified_service import UnifiedAIService
 from app.services.ai.base_provider import ChatMessage
+from app.services.rag.prompts import COLLECTION_PROMPTS
 
 class ProgressTracker:
     """Thread-safe progress tracking for RAG operations"""
@@ -92,6 +93,7 @@ class RAGService:
         self.vector_store = VectorStoreService()
         self.processor = DocumentProcessor()
         self.ai_service = UnifiedAIService(db, user)
+        self.prompts = COLLECTION_PROMPTS.get(collection_name, COLLECTION_PROMPTS["default"])
 
         # Initialize text splitter for direct text processing
         self.text_splitter = RecursiveCharacterTextSplitter(
@@ -210,6 +212,7 @@ class RAGService:
     async def query(
         self,
         question: str,
+        collection_override: str = None,
         history: List[ChatMessage] = [],
         provider: str = "groq",
         model: str = "llama-3.3-70b-versatile",
@@ -221,7 +224,11 @@ class RAGService:
         """
         Execute RAG query with improved structured prompting.
         """
-        # 1. Retrieve relevant documents
+
+        current_collection = collection_override or self.collection_name
+        self.prompts = COLLECTION_PROMPTS.get(current_collection, COLLECTION_PROMPTS["default"])
+        
+        # Retrieve relevant documents
         relevant_docs = await self.search_documents(question, n_results=n_context_docs)
 
         if not relevant_docs:
@@ -284,28 +291,12 @@ class RAGService:
         return "\n".join(context_parts)
 
     def _build_system_prompt(self) -> str:
-        return """You are a technical expert. Format your responses for high scannability:
-
-    1. Use clear H3 headers for different sections.
-    2. Use bullet points for lists of features or benefits.
-    3. Keep paragraphs short (2-3 sentences) to create a 'line-spaced' effect.
-    4. Use **bolding** for technical terms like "theme.json" or "FSE".
-    5. ALWAYS cite sources as [N] at the end of the relevant sentence.
-
-    Structure your answer logically: Overview -> Key Technical Details -> Installation/Usage (if needed/asked/required) -> Summary."""
-
-    def _build_user_prompt(self, question: str, context: str) -> str:
-        """Build user prompt with question and context"""
-        return f"""Context Documents:
-{context}
-
-Question: {question}
-
-Please answer the question based on the context provided above. If you reference specific information, cite the source number."""
+        return self.prompts["system"]
 
     def _build_user_prompt(self, question: str, context: str) -> str:
         """Structured user prompt to enforce context adherence"""
-        return f"""Below are several context documents provided to assist you. 
+        header = self.prompts["user_header"]
+        return f"""### {header}
 
 ### CONTEXT DOCUMENTS:
 {context}
