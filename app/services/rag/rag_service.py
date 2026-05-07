@@ -209,6 +209,37 @@ class RAGService:
 
         return documents
 
+    async def _condense_question(
+        self, question: str, history: List[ChatMessage], provider: str, model: str
+    ) -> str:
+        """Converts a follow-up question into a standalone search query."""
+        if not history:
+            return question
+
+        history_text = "\n".join([f"{m.role}: {m.content}" for m in history[-5:]]) # Last 5 for context
+        
+        rewrite_prompt = f"""Given the following conversation and a follow-up question, 
+        rephrase the follow-up into a standalone search query.
+        
+        HISTORY:
+        {history_text}
+        
+        FOLLOW-UP: {question}
+        
+        Standalone query:"""
+
+        try:
+            response = await self.ai_service.chat(
+                provider=provider,
+                model=model,
+                messages=[ChatMessage(role="user", content=rewrite_prompt)],
+                temperature=0, # Keep it deterministic
+                max_tokens=100,
+            )
+            return response.content.strip()
+        except Exception:
+            return question # Fallback to original if rewriting fails
+        
     async def query(
         self,
         question: str,
@@ -227,9 +258,11 @@ class RAGService:
 
         current_collection = collection_override or self.collection_name
         self.prompts = COLLECTION_PROMPTS.get(current_collection, COLLECTION_PROMPTS["default"])
-        
+
+        search_query = await self._condense_question(question, history, provider, model)
+
         # Retrieve relevant documents
-        relevant_docs = await self.search_documents(question, n_results=n_context_docs)
+        relevant_docs = await self.search_documents(search_query, n_results=n_context_docs)
 
         if not relevant_docs:
             return {
