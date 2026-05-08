@@ -136,28 +136,19 @@ class AgentService:
         return list(result.scalars().all())
     
     async def start_session(
-        self, 
-        agent_id: int, 
+        self,
+        agent_id: int,
         conversation_id: Optional[str] = None,
         user_id: Optional[int] = None
-    ) -> AgentSession:
+    ) -> Dict[str, Any]:
         """
         Start new agent session
-        
-        Args:
-            agent_id: Agent ID
-            conversation_id: Associated conversation ID
-            user_id: User ID for logged-in users
-            
-        Returns:
-            Created session
         """
         agent = await self.get_agent(agent_id)
-        
         # Initialize state machine
         state_machine = AgentStateMachine(agent.config)
         first_step = state_machine.get_current_step()
-        
+
         session = AgentSession(
             agent_id=agent_id,
             conversation_id=conversation_id,
@@ -165,13 +156,26 @@ class AgentService:
             current_step=first_step["id"] if first_step else None,
             status=SessionStatus.IN_PROGRESS
         )
-        
+
         self.db.add(session)
         await self.db.commit()
         await self.db.refresh(session)
-        
+
         logger.info(f"Started session {session.id} for agent {agent.name}")
-        return session
+
+        first_prompt = None
+
+        if first_step:
+            first_prompt = first_step["prompt"]
+
+        return {
+            "session": session,
+            "welcome_message": agent.welcome_message,
+            "first_prompt": first_prompt,
+            "current_step": first_step["id"] if first_step else None,
+            "progress": state_machine.get_progress(),
+            "is_completed": False,
+        }
     
     async def process_message(
         self, 

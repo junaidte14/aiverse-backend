@@ -147,50 +147,45 @@ async def delete_agent(
 
 # ==================== AGENT SESSIONS ====================
 
-from fastapi import Request
-import traceback
-
-@router.post("/sessions")
+@router.post("/sessions", response_model=SessionResponse)
 async def start_session(
-    request: Request,
+    session_data: SessionCreate,
     db: AsyncSession = Depends(get_db),
     current_user: Optional[User] = Depends(get_current_active_user)
 ):
+    service = AgentService(db, current_user)
+
     try:
-        body = await request.json()
-
-        print("RAW BODY:", body)
-
-        service = AgentService(db, current_user)
-
         session = await service.start_session(
-            agent_id=body.get("agent_id"),
-            conversation_id=body.get("conversation_id"),
-            user_id=body.get("user_id")
+            agent_id=session_data.agent_id,
+            conversation_id=(
+                str(session_data.conversation_id)
+                if session_data.conversation_id
+                else None
+            ),
+            user_id=current_user.id if current_user else None
         )
 
-        print("SESSION:", session.__dict__)
-
         return {
-            "id": session.id,
-            "agent_id": session.agent_id,
-            "conversation_id": session.conversation_id,
-            "status": str(session.status),
-            "current_step": session.current_step,
-            "collected_data": session.collected_data or {},
-            "retry_count": session.retry_count,
-            "started_at": session.started_at,
-            "completed_at": session.completed_at,
+            "id": session["session"].id,
+            "agent_id": session["session"].agent_id,
+            "conversation_id": session["session"].conversation_id,
+            "status": session["session"].status,
+            "current_step": session["current_step"],
+            "collected_data": session["session"].collected_data,
+            "started_at": session["session"].started_at,
+            "last_activity_at": session["session"].last_activity_at,
+            "completed_at": session["session"].completed_at,
+            "welcome_message": session["welcome_message"],
+            "first_prompt": session["first_prompt"],
+            "progress": session["progress"],
+            "is_completed": session["is_completed"],
         }
 
     except Exception as e:
-        traceback.print_exc()
-
-        return {
-            "error_type": type(e).__name__,
-            "error": str(e)
-        }
-      
+        await db.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+          
 @router.post("/sessions/{session_id}/message", response_model=AgentMessageResponse)
 async def process_message(
     session_id: int,

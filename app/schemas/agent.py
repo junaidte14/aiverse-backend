@@ -124,6 +124,10 @@ class SessionResponse(BaseModel):
     retry_count: int
     started_at: datetime
     completed_at: Optional[datetime]
+    welcome_message: Optional[str] = None
+    first_prompt: Optional[str] = None
+    progress: Optional[dict] = None
+    is_completed: bool = False
 
     class Config:
         from_attributes = True
