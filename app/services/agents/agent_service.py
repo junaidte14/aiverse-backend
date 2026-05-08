@@ -1,5 +1,6 @@
 """
 Agent Service - Core orchestration for conversational agents
+PRODUCTION-READY VERSION with enhanced error handling
 """
 
 from typing import Dict, Any, Optional, List
@@ -20,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 class AgentService:
     """
-    Main service for agent operations
+    Main service for agent operations with production-ready error handling
     """
     
     def __init__(self, db: AsyncSession, user: Optional[User] = None):
@@ -36,69 +37,91 @@ class AgentService:
         self.ai_extractor = AIValueExtractor()
     
     async def create_agent(self, agent_data: Dict[str, Any]) -> Agent:
-        """Create new agent"""
-
-        # Convert all nested Pydantic objects safely
-        agent_data = AgentCreate(**agent_data).model_dump(mode="python")
-
-        agent = Agent(
-            user_id=self.user.id,
-            **agent_data
-        )
-
-        self.db.add(agent)
-
+        """
+        Create new agent with transaction safety
+        """
         try:
+            # Convert all nested Pydantic objects safely
+            agent_data = AgentCreate(**agent_data).model_dump(mode="python")
+
+            agent = Agent(
+                user_id=self.user.id,
+                **agent_data
+            )
+
+            self.db.add(agent)
             await self.db.commit()
             await self.db.refresh(agent)
+            
+            logger.info(f"Created agent: {agent.name} (ID: {agent.id})")
+            return agent
 
-        except Exception:
+        except Exception as e:
             await self.db.rollback()
-            logger.exception("Failed to create agent")
-            raise
-
-        return agent
+            logger.exception(f"Failed to create agent: {str(e)}")
+            raise ValueError(f"Failed to create agent: {str(e)}")
 
     async def update_agent(self, agent_id: int, update_data: Dict[str, Any]) -> Agent:
-        """Update agent configuration"""
-        result = await self.db.execute(
-            select(Agent).where(
-                Agent.id == agent_id,
-                Agent.user_id == self.user.id
+        """
+        Update agent configuration with transaction safety
+        """
+        try:
+            result = await self.db.execute(
+                select(Agent).where(
+                    Agent.id == agent_id,
+                    Agent.user_id == self.user.id
+                )
             )
-        )
-        agent = result.scalar_one_or_none()
-        
-        if not agent:
-            raise ValueError("Agent not found")
-        
-        for key, value in update_data.items():
-            if hasattr(agent, key):
-                setattr(agent, key, value)
-        
-        await self.db.commit()
-        await self.db.refresh(agent)
-        
-        logger.info(f"Updated agent: {agent.name} (ID: {agent.id})")
-        return agent
+            agent = result.scalar_one_or_none()
+            
+            if not agent:
+                raise ValueError("Agent not found or access denied")
+            
+            for key, value in update_data.items():
+                if hasattr(agent, key):
+                    setattr(agent, key, value)
+            
+            await self.db.commit()
+            await self.db.refresh(agent)
+            
+            logger.info(f"Updated agent: {agent.name} (ID: {agent.id})")
+            return agent
+            
+        except ValueError:
+            raise
+        except Exception as e:
+            await self.db.rollback()
+            logger.exception(f"Failed to update agent {agent_id}: {str(e)}")
+            raise ValueError(f"Failed to update agent: {str(e)}")
     
     async def delete_agent(self, agent_id: int) -> None:
-        """Delete agent and all sessions"""
-        result = await self.db.execute(
-            select(Agent).where(
-                Agent.id == agent_id,
-                Agent.user_id == self.user.id
+        """
+        Delete agent and all sessions with transaction safety
+        """
+        try:
+            result = await self.db.execute(
+                select(Agent).where(
+                    Agent.id == agent_id,
+                    Agent.user_id == self.user.id
+                )
             )
-        )
-        agent = result.scalar_one_or_none()
-        
-        if not agent:
-            raise ValueError("Agent not found")
-        
-        await self.db.delete(agent)
-        await self.db.commit()
-        
-        logger.info(f"Deleted agent: {agent.name} (ID: {agent.id})")
+            agent = result.scalar_one_or_none()
+            
+            if not agent:
+                raise ValueError("Agent not found or access denied")
+            
+            agent_name = agent.name
+            await self.db.delete(agent)
+            await self.db.commit()
+            
+            logger.info(f"Deleted agent: {agent_name} (ID: {agent_id})")
+            
+        except ValueError:
+            raise
+        except Exception as e:
+            await self.db.rollback()
+            logger.exception(f"Failed to delete agent {agent_id}: {str(e)}")
+            raise ValueError(f"Failed to delete agent: {str(e)}")
     
     async def get_agent(self, agent_id: int) -> Agent:
         """Get agent by ID"""
@@ -108,7 +131,7 @@ class AgentService:
         agent = result.scalar_one_or_none()
         
         if not agent:
-            raise ValueError("Agent not found")
+            raise ValueError(f"Agent {agent_id} not found")
         
         return agent
     
@@ -126,7 +149,7 @@ class AgentService:
             query = query.where(Agent.user_id == self.user.id)
         
         if status:
-            # Production check: handle both string "active" and Enum AgentStatus.ACTIVE
+            # Handle both string "active" and Enum AgentStatus.ACTIVE
             status_val = status.value if hasattr(status, "value") else str(status).lower()
             query = query.where(Agent.status == status_val)
         
@@ -142,40 +165,68 @@ class AgentService:
         user_id: Optional[int] = None
     ) -> Dict[str, Any]:
         """
-        Start new agent session
+        Start new agent session with proper transaction handling
+        
+        Args:
+            agent_id: Agent ID
+            conversation_id: Optional conversation ID for tracking
+            user_id: Optional user ID for logged-in users
+            
+        Returns:
+            Dict with session details and first prompt
         """
-        agent = await self.get_agent(agent_id)
-        # Initialize state machine
-        state_machine = AgentStateMachine(agent.config)
-        first_step = state_machine.get_current_step()
+        try:
+            # Load agent configuration
+            agent = await self.get_agent(agent_id)
+            
+            # Validate agent is active
+            if agent.status != "active":
+                raise ValueError(f"Agent '{agent.name}' is not active")
+            
+            # Initialize state machine
+            state_machine = AgentStateMachine(agent.config)
+            first_step = state_machine.get_current_step()
 
-        session = AgentSession(
-            agent_id=agent_id,
-            conversation_id=conversation_id,
-            user_id=user_id,
-            current_step=first_step["id"] if first_step else None,
-            status=SessionStatus.IN_PROGRESS
-        )
+            # Create session
+            session = AgentSession(
+                agent_id=agent_id,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                current_step=first_step["id"] if first_step else None,
+                status=SessionStatus.IN_PROGRESS,
+                last_activity_at=datetime.utcnow()
+            )
 
-        self.db.add(session)
-        await self.db.commit()
-        await self.db.refresh(session)
+            self.db.add(session)
+            await self.db.commit()
+            await self.db.refresh(session)
 
-        logger.info(f"Started session {session.id} for agent {agent.name}")
+            logger.info(
+                f"Started session {session.id} for agent '{agent.name}' (ID: {agent.id})",
+                extra={
+                    "session_id": session.id,
+                    "agent_id": agent_id,
+                    "conversation_id": conversation_id
+                }
+            )
 
-        first_prompt = None
+            first_prompt = first_step["prompt"] if first_step else None
 
-        if first_step:
-            first_prompt = first_step["prompt"]
-
-        return {
-            "session": session,
-            "welcome_message": agent.welcome_message,
-            "first_prompt": first_prompt,
-            "current_step": first_step["id"] if first_step else None,
-            "progress": state_machine.get_progress(),
-            "is_completed": False,
-        }
+            return {
+                "session": session,
+                "welcome_message": agent.welcome_message,
+                "first_prompt": first_prompt,
+                "current_step": first_step["id"] if first_step else None,
+                "progress": state_machine.get_progress(),
+                "is_completed": False,
+            }
+            
+        except ValueError:
+            raise
+        except Exception as e:
+            await self.db.rollback()
+            logger.exception(f"Failed to start session for agent {agent_id}: {str(e)}")
+            raise ValueError(f"Failed to start agent session: {str(e)}")
     
     async def process_message(
         self, 
@@ -192,99 +243,115 @@ class AgentService:
         Returns:
             Dict with agent response and session state
         """
-        # Load session
-        result = await self.db.execute(
-            select(AgentSession).where(AgentSession.id == session_id)
-        )
-        session = result.scalar_one_or_none()
-        
-        if not session:
-            raise ValueError("Session not found")
-        
-        if session.status != SessionStatus.IN_PROGRESS:
-            raise ValueError(f"Session is {session.status}")
-        
-        # Load agent
-        agent = await self.get_agent(session.agent_id)
-        
-        # Initialize state machine from session state
-        state_machine = AgentStateMachine(agent.config)
-        state_machine.current_step_id = session.current_step
-        state_machine.collected_data = session.collected_data or {}
-        
-        current_step = state_machine.get_current_step()
-        
-        if not current_step:
-            return await self._complete_session(session, agent, state_machine)
-        
-        # Extract value using AI if enabled
-        extracted_value = None
-        if current_step.get("ai_extract", True):
-            extracted_value = await self.ai_extractor.extract_value(
-                user_message=user_message,
-                field_name=current_step["field"],
-                field_type=current_step.get("field_type", "text"),
-                validation=current_step.get("validation")
+        try:
+            # Load session
+            result = await self.db.execute(
+                select(AgentSession).where(AgentSession.id == session_id)
             )
-        
-        # Process input through state machine
-        result, error = state_machine.process_user_input(user_message, extracted_value)
-        
-        # Update session
-        session.collected_data = state_machine.collected_data
-        session.current_step = state_machine.current_step_id
-        session.last_activity_at = datetime.utcnow()
-        
-        # Handle result
-        if result == StepResult.RETRY:
-            session.retry_count += 1
-            await self.db.commit()
+            session = result.scalar_one_or_none()
             
-            return {
-                "message": error or agent.error_message,
-                "current_step": current_step["id"],
-                "step_prompt": current_step["prompt"],
-                "is_completed": False,
-                "retry": True,
-                "collected_data": state_machine.collected_data
-            }
-        
-        elif result == StepResult.FAILED:
-            session.status = SessionStatus.FAILED
-            await self.db.commit()
+            if not session:
+                raise ValueError(f"Session {session_id} not found")
             
-            return {
-                "message": f"Session failed: {error}",
-                "is_completed": False,
-                "failed": True
-            }
-        
-        elif result == StepResult.SUCCESS:
-            # Check if workflow complete
-            if state_machine.is_complete():
+            if session.status != SessionStatus.IN_PROGRESS:
+                raise ValueError(f"Session is {session.status}, cannot process messages")
+            
+            # Load agent
+            agent = await self.get_agent(session.agent_id)
+            
+            # Initialize state machine from session state
+            state_machine = AgentStateMachine(agent.config)
+            state_machine.current_step_id = session.current_step
+            state_machine.collected_data = session.collected_data or {}
+            state_machine.retry_counts = getattr(session, 'retry_counts', {})
+            
+            current_step = state_machine.get_current_step()
+            
+            if not current_step:
                 return await self._complete_session(session, agent, state_machine)
             
-            # Move to next step
-            next_step = state_machine.get_current_step()
-            session.retry_count = 0  # Reset retry count for new step
-            await self.db.commit()
+            # Extract value using AI if enabled
+            extracted_value = None
+            if current_step.get("ai_extract", True):
+                try:
+                    extracted_value = await self.ai_extractor.extract_value(
+                        user_message=user_message,
+                        field_name=current_step["field"],
+                        field_type=current_step.get("field_type", "text"),
+                        validation=current_step.get("validation")
+                    )
+                except Exception as e:
+                    logger.warning(f"AI extraction failed, using raw input: {str(e)}")
+                    extracted_value = None
             
+            # Process input through state machine
+            result, error = state_machine.process_user_input(user_message, extracted_value)
+            
+            # Update session state
+            session.collected_data = state_machine.collected_data
+            session.current_step = state_machine.current_step_id
+            session.last_activity_at = datetime.utcnow()
+            
+            # Handle different results
+            if result == StepResult.RETRY:
+                session.retry_count += 1
+                await self.db.commit()
+                
+                return {
+                    "message": error or agent.error_message or "Please try again.",
+                    "current_step": current_step["id"],
+                    "step_prompt": current_step["prompt"],
+                    "is_completed": False,
+                    "retry": True,
+                    "collected_data": state_machine.collected_data,
+                    "progress": state_machine.get_progress()
+                }
+            
+            elif result == StepResult.FAILED:
+                session.status = SessionStatus.FAILED
+                await self.db.commit()
+                
+                logger.warning(f"Session {session_id} failed: {error}")
+                
+                return {
+                    "message": f"Session failed: {error}",
+                    "is_completed": False,
+                    "failed": True
+                }
+            
+            elif result == StepResult.SUCCESS:
+                # Check if workflow complete
+                if state_machine.is_complete():
+                    return await self._complete_session(session, agent, state_machine)
+                
+                # Move to next step
+                next_step = state_machine.get_current_step()
+                session.retry_count = 0  # Reset retry count for new step
+                await self.db.commit()
+                
+                return {
+                    "message": f"Great! {next_step['prompt']}",
+                    "current_step": next_step["id"],
+                    "step_prompt": next_step["prompt"],
+                    "is_completed": False,
+                    "collected_data": state_machine.collected_data,
+                    "progress": state_machine.get_progress()
+                }
+            
+            # Default fallback
+            await self.db.commit()
             return {
-                "message": f"Great! {next_step['prompt']}",
-                "current_step": next_step["id"],
-                "step_prompt": next_step["prompt"],
-                "is_completed": False,
-                "collected_data": state_machine.collected_data,
-                "progress": state_machine.get_progress()
+                "message": agent.error_message or "I didn't understand. Please try again.",
+                "current_step": current_step["id"],
+                "is_completed": False
             }
-        
-        # Default fallback
-        await self.db.commit()
-        return {
-            "message": agent.error_message,
-            "current_step": current_step["id"],
-            "is_completed": False
-        }
+            
+        except ValueError:
+            raise
+        except Exception as e:
+            await self.db.rollback()
+            logger.exception(f"Failed to process message for session {session_id}: {str(e)}")
+            raise ValueError(f"Failed to process message: {str(e)}")
     
     async def _complete_session(
         self, 
@@ -303,41 +370,59 @@ class AgentService:
         Returns:
             Completion response
         """
-        session.status = SessionStatus.COMPLETED
-        session.completed_at = datetime.utcnow()
-        session.collected_data = state_machine.collected_data
-        
-        # Execute completion actions
-        actions = agent.config.get("actions", [])
-        action_results = []
-        
-        for action_config in actions:
-            if action_config.get("trigger") == "on_completion" and action_config.get("enabled", True):
-                try:
-                    result = await self._execute_action(
-                        session=session,
-                        action_type=action_config["type"],
-                        action_config=action_config.get("config", {}),
-                        session_data=state_machine.collected_data
-                    )
-                    action_results.append(result)
-                except Exception as e:
-                    logger.error(f"Action {action_config['type']} failed: {str(e)}")
-                    action_results.append({
-                        "action": action_config["type"],
-                        "success": False,
-                        "error": str(e)
-                    })
-        
-        await self.db.commit()
-        
-        return {
-            "message": agent.completion_message,
-            "is_completed": True,
-            "collected_data": state_machine.collected_data,
-            "actions_executed": action_results,
-            "session_id": session.id
-        }
+        try:
+            session.status = SessionStatus.COMPLETED
+            session.completed_at = datetime.utcnow()
+            session.collected_data = state_machine.collected_data
+            
+            # Execute completion actions
+            actions = agent.config.get("actions", [])
+            action_results = []
+            
+            for action_config in actions:
+                if action_config.get("trigger") == "on_completion" and action_config.get("enabled", True):
+                    try:
+                        result = await self._execute_action(
+                            session=session,
+                            action_type=action_config["type"],
+                            action_config=action_config.get("config", {}),
+                            session_data=state_machine.collected_data
+                        )
+                        action_results.append(result)
+                    except Exception as e:
+                        logger.error(
+                            f"Action {action_config['type']} failed for session {session.id}: {str(e)}",
+                            exc_info=True
+                        )
+                        action_results.append({
+                            "action": action_config["type"],
+                            "success": False,
+                            "error": str(e)
+                        })
+            
+            await self.db.commit()
+            
+            logger.info(
+                f"Completed session {session.id} for agent '{agent.name}'",
+                extra={
+                    "session_id": session.id,
+                    "agent_id": agent.id,
+                    "actions_executed": len(action_results)
+                }
+            )
+            
+            return {
+                "message": agent.completion_message or "Thank you! Your submission is complete.",
+                "is_completed": True,
+                "collected_data": state_machine.collected_data,
+                "actions_executed": action_results,
+                "session_id": session.id
+            }
+            
+        except Exception as e:
+            await self.db.rollback()
+            logger.exception(f"Failed to complete session {session.id}: {str(e)}")
+            raise ValueError(f"Failed to complete session: {str(e)}")
     
     async def _execute_action(
         self, 
@@ -358,29 +443,44 @@ class AgentService:
         Returns:
             Action result
         """
-        # Execute action
-        result = await ActionRegistry.execute(
-            action_type=action_type,
-            session_data=session_data,
-            config=action_config
-        )
-        
-        # Log action
-        action_log = AgentActionLog(
-            session_id=session.id,
-            action_type=action_type,
-            action_config=action_config,
-            status="success" if result.get("success") else "failed",
-            response=result.get("result"),
-            error=result.get("error")
-        )
-        
-        self.db.add(action_log)
-        await self.db.commit()
-        
-        logger.info(f"Executed action {action_type} for session {session.id}: {result.get('success')}")
-        
-        return result
+        try:
+            # Execute action
+            result = await ActionRegistry.execute(
+                action_type=action_type,
+                session_data=session_data,
+                config=action_config
+            )
+            
+            # Log action
+            action_log = AgentActionLog(
+                session_id=session.id,
+                action_type=action_type,
+                action_config=action_config,
+                status="success" if result.get("success") else "failed",
+                response=result.get("result"),
+                error=result.get("error")
+            )
+            
+            self.db.add(action_log)
+            await self.db.commit()
+            
+            logger.info(
+                f"Executed action {action_type} for session {session.id}",
+                extra={
+                    "action_type": action_type,
+                    "session_id": session.id,
+                    "success": result.get("success")
+                }
+            )
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"Action execution failed: {str(e)}", exc_info=True)
+            return {
+                "success": False,
+                "error": str(e)
+            }
     
     async def get_session(self, session_id: int) -> AgentSession:
         """Get session by ID"""
@@ -390,7 +490,7 @@ class AgentService:
         session = result.scalar_one_or_none()
         
         if not session:
-            raise ValueError("Session not found")
+            raise ValueError(f"Session {session_id} not found")
         
         return session
     
@@ -445,20 +545,26 @@ class AgentService:
         Returns:
             Number of cleaned up sessions
         """
-        cutoff_time = datetime.utcnow() - timedelta(hours=hours)
-        
-        result = await self.db.execute(
-            select(AgentSession).where(
-                AgentSession.status == SessionStatus.IN_PROGRESS,
-                AgentSession.last_activity_at < cutoff_time
+        try:
+            cutoff_time = datetime.utcnow() - timedelta(hours=hours)
+            
+            result = await self.db.execute(
+                select(AgentSession).where(
+                    AgentSession.status == SessionStatus.IN_PROGRESS,
+                    AgentSession.last_activity_at < cutoff_time
+                )
             )
-        )
-        sessions = result.scalars().all()
-        
-        for session in sessions:
-            session.status = SessionStatus.ABANDONED
-        
-        await self.db.commit()
-        
-        logger.info(f"Marked {len(sessions)} sessions as abandoned")
-        return len(sessions)
+            sessions = result.scalars().all()
+            
+            for session in sessions:
+                session.status = SessionStatus.ABANDONED
+            
+            await self.db.commit()
+            
+            logger.info(f"Marked {len(sessions)} sessions as abandoned")
+            return len(sessions)
+            
+        except Exception as e:
+            await self.db.rollback()
+            logger.exception(f"Failed to cleanup abandoned sessions: {str(e)}")
+            raise ValueError(f"Failed to cleanup sessions: {str(e)}")
