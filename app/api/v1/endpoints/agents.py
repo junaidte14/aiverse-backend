@@ -38,6 +38,7 @@ async def create_agent(
     service = AgentService(db, current_user)
     
     try:
+        print(agent_data)
         agent = await service.create_agent(agent_data.model_dump())
         
         # Get stats
@@ -146,31 +147,50 @@ async def delete_agent(
 
 # ==================== AGENT SESSIONS ====================
 
-@router.post("/sessions", response_model=SessionResponse)
+from fastapi import Request
+import traceback
+
+@router.post("/sessions")
 async def start_session(
-    session_data: SessionCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: Optional[User] = Depends(get_current_active_user)
 ):
-    """
-    Start new agent session
-    
-    Can be used by authenticated users or guests
-    """
-    service = AgentService(db, current_user)
-    
     try:
+        body = await request.json()
+
+        print("RAW BODY:", body)
+
+        service = AgentService(db, current_user)
+
         session = await service.start_session(
-            agent_id=session_data.agent_id,
-            conversation_id=session_data.conversation_id,
-            user_id=session_data.user_id or (current_user.id if current_user else None)
+            agent_id=body.get("agent_id"),
+            conversation_id=body.get("conversation_id"),
+            user_id=body.get("user_id")
         )
-        
-        return SessionResponse(**session.__dict__)
+
+        print("SESSION:", session.__dict__)
+
+        return {
+            "id": session.id,
+            "agent_id": session.agent_id,
+            "conversation_id": session.conversation_id,
+            "status": str(session.status),
+            "current_step": session.current_step,
+            "collected_data": session.collected_data or {},
+            "retry_count": session.retry_count,
+            "started_at": session.started_at,
+            "completed_at": session.completed_at,
+        }
+
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        traceback.print_exc()
 
-
+        return {
+            "error_type": type(e).__name__,
+            "error": str(e)
+        }
+      
 @router.post("/sessions/{session_id}/message", response_model=AgentMessageResponse)
 async def process_message(
     session_id: int,

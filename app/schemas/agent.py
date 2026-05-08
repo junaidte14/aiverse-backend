@@ -110,25 +110,23 @@ class AgentResponse(BaseModel):
 class SessionCreate(BaseModel):
     """Create agent session"""
     agent_id: int
-    conversation_id: Optional[int] = None
+    conversation_id: Optional[str] = None
     user_id: Optional[int] = None
 
 
 class SessionResponse(BaseModel):
-    """Session response"""
     id: int
     agent_id: int
-    conversation_id: Optional[int]
+    conversation_id: Optional[str]
     status: SessionStatus
     current_step: Optional[str]
-    collected_data: Dict[str, Any]
+    collected_data: Dict[str, Any] = Field(default_factory=dict)
     retry_count: int
     started_at: datetime
     completed_at: Optional[datetime]
-    
+
     class Config:
         from_attributes = True
-
 
 class SessionUpdate(BaseModel):
     """Update session"""

@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 import logging
 
 from app.db.models.agent import Agent, AgentSession, AgentActionLog, SessionStatus
+from app.schemas.agent import AgentCreate
 from app.db.models.user import User
 from app.services.agents.state_machine import AgentStateMachine, StepResult
 from app.services.agents.actions import ActionRegistry
@@ -36,18 +37,28 @@ class AgentService:
     
     async def create_agent(self, agent_data: Dict[str, Any]) -> Agent:
         """Create new agent"""
+
+        # Convert all nested Pydantic objects safely
+        agent_data = AgentCreate(**agent_data).model_dump(mode="python")
+
         agent = Agent(
             user_id=self.user.id,
             **agent_data
         )
-        
+
         self.db.add(agent)
-        await self.db.commit()
-        await self.db.refresh(agent)
-        
-        logger.info(f"Created agent: {agent.name} (ID: {agent.id})")
+
+        try:
+            await self.db.commit()
+            await self.db.refresh(agent)
+
+        except Exception:
+            await self.db.rollback()
+            logger.exception("Failed to create agent")
+            raise
+
         return agent
-    
+
     async def update_agent(self, agent_id: int, update_data: Dict[str, Any]) -> Agent:
         """Update agent configuration"""
         result = await self.db.execute(
@@ -115,7 +126,9 @@ class AgentService:
             query = query.where(Agent.user_id == self.user.id)
         
         if status:
-            query = query.where(Agent.status == status)
+            # Production check: handle both string "active" and Enum AgentStatus.ACTIVE
+            status_val = status.value if hasattr(status, "value") else str(status).lower()
+            query = query.where(Agent.status == status_val)
         
         query = query.order_by(Agent.created_at.desc())
         
@@ -125,7 +138,7 @@ class AgentService:
     async def start_session(
         self, 
         agent_id: int, 
-        conversation_id: Optional[int] = None,
+        conversation_id: Optional[str] = None,
         user_id: Optional[int] = None
     ) -> AgentSession:
         """

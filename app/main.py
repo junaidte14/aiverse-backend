@@ -35,10 +35,10 @@ async def lifespan(app: FastAPI):
     print(f"🔧 Debug mode: {settings.DEBUG}")
 
     # Pre-load Embedding Model (The "Warm-up")
-    print("🧠 Initializing AI models...")
+    #print("🧠 Initializing AI models...")
     # This triggers the LightweightEmbeddings().__new__ logic
-    get_embedding_function() 
-    print("✅ Embedding model loaded and ready")
+    #get_embedding_function() 
+    #print("✅ Embedding model loaded and ready")
 
     # Check database connection
     db_connected = await check_database_connection()
@@ -115,8 +115,8 @@ def create_application() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.add_middleware(PerformanceMiddleware, slow_request_threshold=1.0)
-    app.add_middleware(LoggingMiddleware)
+    #app.add_middleware(PerformanceMiddleware, slow_request_threshold=1.0)
+    #app.add_middleware(LoggingMiddleware)
 
     # Exception Handlers
     app.add_exception_handler(AppException, app_exception_handler)

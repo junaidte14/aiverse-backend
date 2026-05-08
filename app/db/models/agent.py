@@ -16,6 +16,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import relationship
 import enum
+from sqlalchemy.dialects import postgresql
 
 from app.db.base import Base
 
@@ -56,9 +57,27 @@ class Agent(Base):
     
     # Basic Info
     name = Column(String(255), nullable=False)
-    agent_type = Column(SQLEnum(AgentType), nullable=False)
+    agent_type = Column(
+        SQLEnum(
+            AgentType,
+            values_callable=lambda x: [e.value for e in x],
+            name="agenttype",
+            create_type=False,
+        ),
+        nullable=False
+    )
+
     description = Column(Text, nullable=True)
-    status = Column(SQLEnum(AgentStatus), default=AgentStatus.DRAFT)
+    
+    status = Column(
+        SQLEnum(
+            AgentStatus,
+            values_callable=lambda x: [e.value for e in x],
+            name="agentstatus",
+            create_type=False,
+        ),
+        default=AgentStatus.DRAFT
+    )
     
     # Owner
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
@@ -117,13 +136,21 @@ class AgentSession(Base):
     
     # References
     agent_id = Column(Integer, ForeignKey("agents.id"), nullable=False)
-    conversation_id = Column(Integer, ForeignKey("conversations.id"), nullable=True)
+    conversation_id = Column(String(36), nullable=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True)  # For logged-in users
     
     # Session State
-    status = Column(SQLEnum(SessionStatus), default=SessionStatus.IN_PROGRESS)
+    status = Column(
+        SQLEnum(
+            SessionStatus,
+            values_callable=lambda x: [e.value for e in x],
+            name="sessionstatus",
+            create_type=False,
+        ),
+        default=SessionStatus.IN_PROGRESS
+    )
     current_step = Column(String(100), nullable=True)
-    collected_data = Column(JSON, default={})
+    collected_data = Column(JSON, default=dict)
     # Example: {"customer_name": "John", "email": "john@example.com", "order_items": [...]}
     
     # Tracking
@@ -133,11 +160,10 @@ class AgentSession(Base):
     last_activity_at = Column(DateTime, default=datetime.utcnow)
     
     # Metadata
-    metadata = Column(JSON, default={})  # Additional tracking info
+    session_metadata = Column("metadata", JSON, default=dict)  # Additional tracking info
     
     # Relationships
     agent = relationship("Agent", back_populates="sessions")
-    conversation = relationship("Conversation")
     actions = relationship("AgentActionLog", back_populates="session", cascade="all, delete-orphan")
 
 
