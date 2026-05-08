@@ -1,0 +1,447 @@
+"""
+Agent Service - Core orchestration for conversational agents
+"""
+
+from typing import Dict, Any, Optional, List
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, func
+from datetime import datetime, timedelta
+import logging
+
+from app.db.models.agent import Agent, AgentSession, AgentActionLog, SessionStatus
+from app.db.models.user import User
+from app.services.agents.state_machine import AgentStateMachine, StepResult
+from app.services.agents.actions import ActionRegistry
+from app.services.agents.ai_extractor import AIValueExtractor
+
+logger = logging.getLogger(__name__)
+
+
+class AgentService:
+    """
+    Main service for agent operations
+    """
+    
+    def __init__(self, db: AsyncSession, user: Optional[User] = None):
+        """
+        Initialize agent service
+        
+        Args:
+            db: Database session
+            user: Current user (optional for guest sessions)
+        """
+        self.db = db
+        self.user = user
+        self.ai_extractor = AIValueExtractor()
+    
+    async def create_agent(self, agent_data: Dict[str, Any]) -> Agent:
+        """Create new agent"""
+        agent = Agent(
+            user_id=self.user.id,
+            **agent_data
+        )
+        
+        self.db.add(agent)
+        await self.db.commit()
+        await self.db.refresh(agent)
+        
+        logger.info(f"Created agent: {agent.name} (ID: {agent.id})")
+        return agent
+    
+    async def update_agent(self, agent_id: int, update_data: Dict[str, Any]) -> Agent:
+        """Update agent configuration"""
+        result = await self.db.execute(
+            select(Agent).where(
+                Agent.id == agent_id,
+                Agent.user_id == self.user.id
+            )
+        )
+        agent = result.scalar_one_or_none()
+        
+        if not agent:
+            raise ValueError("Agent not found")
+        
+        for key, value in update_data.items():
+            if hasattr(agent, key):
+                setattr(agent, key, value)
+        
+        await self.db.commit()
+        await self.db.refresh(agent)
+        
+        logger.info(f"Updated agent: {agent.name} (ID: {agent.id})")
+        return agent
+    
+    async def delete_agent(self, agent_id: int) -> None:
+        """Delete agent and all sessions"""
+        result = await self.db.execute(
+            select(Agent).where(
+                Agent.id == agent_id,
+                Agent.user_id == self.user.id
+            )
+        )
+        agent = result.scalar_one_or_none()
+        
+        if not agent:
+            raise ValueError("Agent not found")
+        
+        await self.db.delete(agent)
+        await self.db.commit()
+        
+        logger.info(f"Deleted agent: {agent.name} (ID: {agent.id})")
+    
+    async def get_agent(self, agent_id: int) -> Agent:
+        """Get agent by ID"""
+        result = await self.db.execute(
+            select(Agent).where(Agent.id == agent_id)
+        )
+        agent = result.scalar_one_or_none()
+        
+        if not agent:
+            raise ValueError("Agent not found")
+        
+        return agent
+    
+    async def list_agents(
+        self, 
+        user_id: Optional[int] = None,
+        status: Optional[str] = None
+    ) -> List[Agent]:
+        """List agents with optional filters"""
+        query = select(Agent)
+        
+        if user_id:
+            query = query.where(Agent.user_id == user_id)
+        elif self.user:
+            query = query.where(Agent.user_id == self.user.id)
+        
+        if status:
+            query = query.where(Agent.status == status)
+        
+        query = query.order_by(Agent.created_at.desc())
+        
+        result = await self.db.execute(query)
+        return list(result.scalars().all())
+    
+    async def start_session(
+        self, 
+        agent_id: int, 
+        conversation_id: Optional[int] = None,
+        user_id: Optional[int] = None
+    ) -> AgentSession:
+        """
+        Start new agent session
+        
+        Args:
+            agent_id: Agent ID
+            conversation_id: Associated conversation ID
+            user_id: User ID for logged-in users
+            
+        Returns:
+            Created session
+        """
+        agent = await self.get_agent(agent_id)
+        
+        # Initialize state machine
+        state_machine = AgentStateMachine(agent.config)
+        first_step = state_machine.get_current_step()
+        
+        session = AgentSession(
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            user_id=user_id,
+            current_step=first_step["id"] if first_step else None,
+            status=SessionStatus.IN_PROGRESS
+        )
+        
+        self.db.add(session)
+        await self.db.commit()
+        await self.db.refresh(session)
+        
+        logger.info(f"Started session {session.id} for agent {agent.name}")
+        return session
+    
+    async def process_message(
+        self, 
+        session_id: int, 
+        user_message: str
+    ) -> Dict[str, Any]:
+        """
+        Process user message in agent session
+        
+        Args:
+            session_id: Session ID
+            user_message: User's message
+            
+        Returns:
+            Dict with agent response and session state
+        """
+        # Load session
+        result = await self.db.execute(
+            select(AgentSession).where(AgentSession.id == session_id)
+        )
+        session = result.scalar_one_or_none()
+        
+        if not session:
+            raise ValueError("Session not found")
+        
+        if session.status != SessionStatus.IN_PROGRESS:
+            raise ValueError(f"Session is {session.status}")
+        
+        # Load agent
+        agent = await self.get_agent(session.agent_id)
+        
+        # Initialize state machine from session state
+        state_machine = AgentStateMachine(agent.config)
+        state_machine.current_step_id = session.current_step
+        state_machine.collected_data = session.collected_data or {}
+        
+        current_step = state_machine.get_current_step()
+        
+        if not current_step:
+            return await self._complete_session(session, agent, state_machine)
+        
+        # Extract value using AI if enabled
+        extracted_value = None
+        if current_step.get("ai_extract", True):
+            extracted_value = await self.ai_extractor.extract_value(
+                user_message=user_message,
+                field_name=current_step["field"],
+                field_type=current_step.get("field_type", "text"),
+                validation=current_step.get("validation")
+            )
+        
+        # Process input through state machine
+        result, error = state_machine.process_user_input(user_message, extracted_value)
+        
+        # Update session
+        session.collected_data = state_machine.collected_data
+        session.current_step = state_machine.current_step_id
+        session.last_activity_at = datetime.utcnow()
+        
+        # Handle result
+        if result == StepResult.RETRY:
+            session.retry_count += 1
+            await self.db.commit()
+            
+            return {
+                "message": error or agent.error_message,
+                "current_step": current_step["id"],
+                "step_prompt": current_step["prompt"],
+                "is_completed": False,
+                "retry": True,
+                "collected_data": state_machine.collected_data
+            }
+        
+        elif result == StepResult.FAILED:
+            session.status = SessionStatus.FAILED
+            await self.db.commit()
+            
+            return {
+                "message": f"Session failed: {error}",
+                "is_completed": False,
+                "failed": True
+            }
+        
+        elif result == StepResult.SUCCESS:
+            # Check if workflow complete
+            if state_machine.is_complete():
+                return await self._complete_session(session, agent, state_machine)
+            
+            # Move to next step
+            next_step = state_machine.get_current_step()
+            session.retry_count = 0  # Reset retry count for new step
+            await self.db.commit()
+            
+            return {
+                "message": f"Great! {next_step['prompt']}",
+                "current_step": next_step["id"],
+                "step_prompt": next_step["prompt"],
+                "is_completed": False,
+                "collected_data": state_machine.collected_data,
+                "progress": state_machine.get_progress()
+            }
+        
+        # Default fallback
+        await self.db.commit()
+        return {
+            "message": agent.error_message,
+            "current_step": current_step["id"],
+            "is_completed": False
+        }
+    
+    async def _complete_session(
+        self, 
+        session: AgentSession, 
+        agent: Agent, 
+        state_machine: AgentStateMachine
+    ) -> Dict[str, Any]:
+        """
+        Complete agent session and execute actions
+        
+        Args:
+            session: Agent session
+            agent: Agent configuration
+            state_machine: State machine with collected data
+            
+        Returns:
+            Completion response
+        """
+        session.status = SessionStatus.COMPLETED
+        session.completed_at = datetime.utcnow()
+        session.collected_data = state_machine.collected_data
+        
+        # Execute completion actions
+        actions = agent.config.get("actions", [])
+        action_results = []
+        
+        for action_config in actions:
+            if action_config.get("trigger") == "on_completion" and action_config.get("enabled", True):
+                try:
+                    result = await self._execute_action(
+                        session=session,
+                        action_type=action_config["type"],
+                        action_config=action_config.get("config", {}),
+                        session_data=state_machine.collected_data
+                    )
+                    action_results.append(result)
+                except Exception as e:
+                    logger.error(f"Action {action_config['type']} failed: {str(e)}")
+                    action_results.append({
+                        "action": action_config["type"],
+                        "success": False,
+                        "error": str(e)
+                    })
+        
+        await self.db.commit()
+        
+        return {
+            "message": agent.completion_message,
+            "is_completed": True,
+            "collected_data": state_machine.collected_data,
+            "actions_executed": action_results,
+            "session_id": session.id
+        }
+    
+    async def _execute_action(
+        self, 
+        session: AgentSession,
+        action_type: str, 
+        action_config: Dict[str, Any],
+        session_data: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """
+        Execute an action and log it
+        
+        Args:
+            session: Agent session
+            action_type: Type of action
+            action_config: Action configuration
+            session_data: Collected session data
+            
+        Returns:
+            Action result
+        """
+        # Execute action
+        result = await ActionRegistry.execute(
+            action_type=action_type,
+            session_data=session_data,
+            config=action_config
+        )
+        
+        # Log action
+        action_log = AgentActionLog(
+            session_id=session.id,
+            action_type=action_type,
+            action_config=action_config,
+            status="success" if result.get("success") else "failed",
+            response=result.get("result"),
+            error=result.get("error")
+        )
+        
+        self.db.add(action_log)
+        await self.db.commit()
+        
+        logger.info(f"Executed action {action_type} for session {session.id}: {result.get('success')}")
+        
+        return result
+    
+    async def get_session(self, session_id: int) -> AgentSession:
+        """Get session by ID"""
+        result = await self.db.execute(
+            select(AgentSession).where(AgentSession.id == session_id)
+        )
+        session = result.scalar_one_or_none()
+        
+        if not session:
+            raise ValueError("Session not found")
+        
+        return session
+    
+    async def get_agent_stats(self, agent_id: int) -> Dict[str, Any]:
+        """Get agent statistics"""
+        # Total sessions
+        total_result = await self.db.execute(
+            select(func.count(AgentSession.id)).where(
+                AgentSession.agent_id == agent_id
+            )
+        )
+        total_sessions = total_result.scalar() or 0
+        
+        # Completed sessions
+        completed_result = await self.db.execute(
+            select(func.count(AgentSession.id)).where(
+                AgentSession.agent_id == agent_id,
+                AgentSession.status == SessionStatus.COMPLETED
+            )
+        )
+        completed_sessions = completed_result.scalar() or 0
+        
+        # Completion rate
+        completion_rate = (completed_sessions / total_sessions * 100) if total_sessions > 0 else 0
+        
+        # Average completion time
+        avg_time_result = await self.db.execute(
+            select(func.avg(
+                func.extract('epoch', AgentSession.completed_at - AgentSession.started_at)
+            )).where(
+                AgentSession.agent_id == agent_id,
+                AgentSession.status == SessionStatus.COMPLETED
+            )
+        )
+        avg_completion_seconds = avg_time_result.scalar() or 0
+        
+        return {
+            "total_sessions": total_sessions,
+            "completed_sessions": completed_sessions,
+            "abandoned_sessions": total_sessions - completed_sessions,
+            "completion_rate": round(completion_rate, 2),
+            "avg_completion_time_minutes": round(avg_completion_seconds / 60, 2)
+        }
+    
+    async def cleanup_abandoned_sessions(self, hours: int = 24) -> int:
+        """
+        Cleanup abandoned sessions older than specified hours
+        
+        Args:
+            hours: Hours threshold
+            
+        Returns:
+            Number of cleaned up sessions
+        """
+        cutoff_time = datetime.utcnow() - timedelta(hours=hours)
+        
+        result = await self.db.execute(
+            select(AgentSession).where(
+                AgentSession.status == SessionStatus.IN_PROGRESS,
+                AgentSession.last_activity_at < cutoff_time
+            )
+        )
+        sessions = result.scalars().all()
+        
+        for session in sessions:
+            session.status = SessionStatus.ABANDONED
+        
+        await self.db.commit()
+        
+        logger.info(f"Marked {len(sessions)} sessions as abandoned")
+        return len(sessions)
