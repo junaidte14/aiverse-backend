@@ -33,7 +33,7 @@ class AgentService:
             user: Current user (optional for guest sessions)
         """
         self.db = db
-        self.user = user
+        self.user_id = user.id if user else None
         self.ai_extractor = AIValueExtractor()
     
     async def create_agent(self, agent_data: Dict[str, Any]) -> Agent:
@@ -45,7 +45,7 @@ class AgentService:
             agent_data = AgentCreate(**agent_data).model_dump(mode="python")
 
             agent = Agent(
-                user_id=self.user.id,
+                user_id=self.user_id,
                 **agent_data
             )
 
@@ -135,99 +135,57 @@ class AgentService:
         
         return agent
     
-    async def list_agents(
-        self, 
-        user_id: Optional[int] = None,
-        status: Optional[str] = None
-    ) -> List[Agent]:
-        """List agents with optional filters"""
+    async def list_agents(self, status: Optional[str] = None):
         query = select(Agent)
-        
-        if user_id:
-            query = query.where(Agent.user_id == user_id)
-        elif self.user:
-            query = query.where(Agent.user_id == self.user.id)
+        if self.user_id:
+            # Now self.user_id is an integer, so this query will work perfectly
+            query = query.where(Agent.user_id == self.user_id)
         
         if status:
-            # Handle both string "active" and Enum AgentStatus.ACTIVE
-            status_val = status.value if hasattr(status, "value") else str(status).lower()
-            query = query.where(Agent.status == status_val)
-        
-        query = query.order_by(Agent.created_at.desc())
-        
+            query = query.where(Agent.status == status)
+            
         result = await self.db.execute(query)
-        return list(result.scalars().all())
+        return result.scalars().all()
     
-    async def start_session(
-        self,
-        agent_id: int,
-        conversation_id: Optional[str] = None,
-        user_id: Optional[int] = None
-    ) -> Dict[str, Any]:
-        """
-        Start new agent session with proper transaction handling
-        
-        Args:
-            agent_id: Agent ID
-            conversation_id: Optional conversation ID for tracking
-            user_id: Optional user ID for logged-in users
-            
-        Returns:
-            Dict with session details and first prompt
-        """
+    async def start_session(self, agent_id: int, conversation_id: Optional[str] = None) -> Dict[str, Any]:
         try:
-            # Load agent configuration
-            agent = await self.get_agent(agent_id)
-            
-            # Validate agent is active
-            if agent.status != "active":
-                raise ValueError(f"Agent '{agent.name}' is not active")
-            
-            # Initialize state machine
-            state_machine = AgentStateMachine(agent.config)
-            first_step = state_machine.get_current_step()
+            # 1. Verify Agent Exists
+            agent = await self.db.get(Agent, agent_id)
+            if not agent:
+                raise ValueError(f"Agent {agent_id} not found")
 
-            # Create session
+            # 2. Create the Session
+            # Ensure self.user_id is an integer (fixed from previous error)
             session = AgentSession(
                 agent_id=agent_id,
+                user_id=self.user_id,
                 conversation_id=conversation_id,
-                user_id=user_id,
-                current_step=first_step["id"] if first_step else None,
                 status=SessionStatus.IN_PROGRESS,
-                last_activity_at=datetime.utcnow()
+                current_step="step_1", # Initialize at the first step
+                started_at=datetime.utcnow()
             )
-
+            
             self.db.add(session)
             await self.db.commit()
             await self.db.refresh(session)
 
-            logger.info(
-                f"Started session {session.id} for agent '{agent.name}' (ID: {agent.id})",
-                extra={
-                    "session_id": session.id,
-                    "agent_id": agent_id,
-                    "conversation_id": conversation_id
-                }
-            )
-
-            first_prompt = first_step["prompt"] if first_step else None
+            # 3. Trigger the "Welcome" flow
+            # Use the agent's pre-configured welcome message
+            welcome_text = agent.welcome_message or "Hello! How can I help you today?"
 
             return {
                 "session": session,
-                "welcome_message": agent.welcome_message,
-                "first_prompt": first_prompt,
-                "current_step": first_step["id"] if first_step else None,
-                "progress": state_machine.get_progress(),
-                "is_completed": False,
+                "initial_response": {
+                    "message": welcome_text,
+                    "current_step": "step_1",
+                    "is_completed": False
+                }
             }
-            
-        except ValueError:
-            raise
         except Exception as e:
             await self.db.rollback()
-            logger.exception(f"Failed to start session for agent {agent_id}: {str(e)}")
-            raise ValueError(f"Failed to start agent session: {str(e)}")
-    
+            logger.error(f"Session creation failed: {str(e)}")
+            raise # FastAPI will convert this to a 400/500 if caught properly
+        
     async def process_message(
         self, 
         session_id: int, 
@@ -249,7 +207,7 @@ class AgentService:
                 select(AgentSession).where(AgentSession.id == session_id)
             )
             session = result.scalar_one_or_none()
-            
+                        
             if not session:
                 raise ValueError(f"Session {session_id} not found")
             
@@ -269,6 +227,14 @@ class AgentService:
             
             if not current_step:
                 return await self._complete_session(session, agent, state_machine)
+            
+            if user_message == "__INIT__":
+                await self.db.commit()
+                return {
+                    "message": current_step["prompt"],
+                    "current_step": current_step["id"],
+                    "is_completed": False,
+                }
             
             # Extract value using AI if enabled
             extracted_value = None

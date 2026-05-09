@@ -153,7 +153,7 @@ async def start_session(
     db: AsyncSession = Depends(get_db),
     current_user: Optional[User] = Depends(get_current_active_user)
 ):
-    service = AgentService(db, current_user)
+    service = AgentService(db, user=current_user)
 
     try:
         session = await service.start_session(

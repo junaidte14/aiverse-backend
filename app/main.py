@@ -37,7 +37,7 @@ async def lifespan(app: FastAPI):
     # Pre-load Embedding Model (The "Warm-up")
     #print("🧠 Initializing AI models...")
     # This triggers the LightweightEmbeddings().__new__ logic
-    #get_embedding_function() 
+    get_embedding_function() 
     #print("✅ Embedding model loaded and ready")
 
     # Check database connection
