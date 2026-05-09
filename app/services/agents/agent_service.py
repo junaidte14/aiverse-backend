@@ -517,24 +517,20 @@ class AgentService:
     ) -> Dict[str, Any]:
         """
         Complete agent session and execute actions
-        
-        Args:
-            session: Agent session
-            agent: Agent configuration
-            state_machine: State machine with collected data
-            
-        Returns:
-            Completion response
         """
         try:
             session.status = SessionStatus.COMPLETED
             session.completed_at = datetime.utcnow()
             session.collected_data = state_machine.collected_data
-            
-            # Execute completion actions
+
+            collected_data = state_machine.collected_data
+
+            # ==============================
+            # 1. EXECUTE COMPLETION ACTIONS
+            # ==============================
             actions = agent.config.get("actions", [])
             action_results = []
-            
+
             for action_config in actions:
                 if action_config.get("trigger") == "on_completion" and action_config.get("enabled", True):
                     try:
@@ -542,9 +538,10 @@ class AgentService:
                             session=session,
                             action_type=action_config["type"],
                             action_config=action_config.get("config", {}),
-                            session_data=state_machine.collected_data
+                            session_data=collected_data
                         )
                         action_results.append(result)
+
                     except Exception as e:
                         logger.error(
                             f"Action {action_config['type']} failed for session {session.id}: {str(e)}",
@@ -555,9 +552,52 @@ class AgentService:
                             "success": False,
                             "error": str(e)
                         })
-            
+
+            # ==============================
+            # 2. GENERATE AI SUMMARY (NEW)
+            # ==============================
+            summary = ""
+
+            try:
+                summary = await self.ai_extractor.generate_summary(
+                    agent_name=agent.name,
+                    collected_data=collected_data
+                )
+            except Exception as e:
+                logger.warning(f"Summary generation failed: {str(e)}")
+
+                # fallback safe summary (no hardcoding fields)
+                summary = "Summary could not be generated, but your data has been saved successfully."
+
+            # ==============================
+            # 3. SAVE TO CHAT HISTORY
+            # ==============================
+            if session.conversation_id:
+                # final assistant message
+                await self.conv_service.add_message(
+                    conversation_id=int(session.conversation_id),
+                    role="assistant",
+                    content=agent.completion_message or "Thank you! Your submission is complete.",
+                    metadata={
+                        "agent_session_id": session.id,
+                        "is_completion": True
+                    }
+                )
+
+                # system-style structured summary message
+                await self.conv_service.add_message(
+                    conversation_id=int(session.conversation_id),
+                    role="system",
+                    content=f"Final Summary:\n{summary}",
+                    metadata={
+                        "agent_session_id": session.id,
+                        "is_summary": True,
+                        "collected_data": collected_data
+                    }
+                )
+
             await self.db.commit()
-            
+
             logger.info(
                 f"Completed session {session.id} for agent '{agent.name}'",
                 extra={
@@ -566,30 +606,26 @@ class AgentService:
                     "actions_executed": len(action_results)
                 }
             )
-            
-            return {
-                "message": (
-                    agent.completion_message
-                    or "Thank you! Your submission is complete."
-                ),
 
+            # ==============================
+            # 4. RESPONSE
+            # ==============================
+            return {
+                "message": agent.completion_message or "Thank you! Your submission is complete.",
                 "current_step": None,
                 "step_prompt": None,
-
                 "is_completed": True,
-
-                "collected_data": state_machine.collected_data,
-
+                "collected_data": collected_data,
                 "actions_executed": action_results,
-
+                "summary": summary,
                 "session_id": session.id
             }
-            
+
         except Exception as e:
             await self.db.rollback()
             logger.exception(f"Failed to complete session {session.id}: {str(e)}")
             raise ValueError(f"Failed to complete session: {str(e)}")
-    
+            
     async def _execute_action(
         self, 
         session: AgentSession,

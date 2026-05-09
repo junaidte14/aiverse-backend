@@ -98,6 +98,59 @@ class AIValueExtractor:
         
         return None
     
+    async def generate_summary(self, agent_name: str, collected_data: dict) -> str:
+        """
+        Generate a clean human-readable summary using Groq
+        """
+
+        try:
+            prompt = f"""
+    You are a professional assistant that summarizes structured form data.
+
+    Agent: {agent_name}
+
+    Convert this into a short human-readable summary.
+
+    Rules:
+    - Do NOT output JSON
+    - Do NOT repeat keys like "customer_name:"
+    - Write natural language
+    - Keep it 3–6 lines max
+    - Make it professional and clear
+
+    DATA:
+    {json.dumps(collected_data, indent=2)}
+    """
+
+            from app.services.ai.groq_provider import GroqProvider
+
+            provider = GroqProvider()
+
+            response = await provider.chat(
+                model=self.model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "You convert structured data into clean human summaries."
+                    },
+                    {
+                        "role": "user",
+                        "content": prompt
+                    }
+                ],
+                temperature=0.3,
+                max_tokens=300
+            )
+
+            if not response or not getattr(response, "content", None):
+                raise ValueError("Empty summary response from Groq")
+
+            return response.content.strip()
+
+        except Exception as e:
+            logger.error(f"Summary generation failed: {str(e)}")
+            raise
+        
     async def _ai_extract(
         self,
         user_message: str,
