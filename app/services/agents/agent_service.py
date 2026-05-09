@@ -267,33 +267,34 @@ class AgentService:
             raise
             
     async def process_message(
-        self, 
-        session_id: int, 
+        self,
+        session_id: int,
         user_message: str
     ) -> Dict[str, Any]:
         """
         Process user message in agent session
-        
-        Args:
-            session_id: Session ID
-            user_message: User's message
-            
-        Returns:
-            Dict with agent response and session state
         """
         try:
+            # =========================
             # Load session
+            # =========================
             result = await self.db.execute(
                 select(AgentSession).where(AgentSession.id == session_id)
             )
+
             session = result.scalar_one_or_none()
-            
+
             if not session:
                 raise ValueError(f"Session {session_id} not found")
-            
+
             if session.status != SessionStatus.IN_PROGRESS:
-                raise ValueError(f"Session is {session.status}, cannot process messages")
-            
+                raise ValueError(
+                    f"Session is {session.status}, cannot process messages"
+                )
+
+            # =========================
+            # Save USER message
+            # =========================
             if session.conversation_id:
                 await self.conv_service.add_message(
                     conversation_id=int(session.conversation_id),
@@ -301,22 +302,34 @@ class AgentService:
                     content=user_message
                 )
 
+            # =========================
             # Load agent
+            # =========================
             agent = await self.get_agent(session.agent_id)
-            
-            # Initialize state machine from session state
+
+            # =========================
+            # Restore state machine
+            # =========================
             state_machine = AgentStateMachine(agent.config)
+
             state_machine.current_step_id = session.current_step
             state_machine.collected_data = session.collected_data or {}
             state_machine.retry_counts = {}
-            
+
             current_step = state_machine.get_current_step()
-            
+
             if not current_step:
-                return await self._complete_session(session, agent, state_machine)
-            
-            # Extract value using AI if enabled
+                return await self._complete_session(
+                    session,
+                    agent,
+                    state_machine
+                )
+
+            # =========================
+            # AI extraction
+            # =========================
             extracted_value = None
+
             if current_step.get("ai_extract", True):
                 try:
                     extracted_value = await self.ai_extractor.extract_value(
@@ -325,23 +338,35 @@ class AgentService:
                         field_type=current_step.get("field_type", "text"),
                         validation=current_step.get("validation")
                     )
+
                 except Exception as e:
-                    logger.warning(f"AI extraction failed, using raw input: {str(e)}")
-                    extracted_value = None
-            
-            # Process input through state machine
-            result, error = state_machine.process_user_input(user_message, extracted_value)
-            
+                    logger.warning(
+                        f"AI extraction failed, using raw input: {str(e)}"
+                    )
+
+            # =========================
+            # Process input
+            # =========================
+            result, error = state_machine.process_user_input(
+                user_message,
+                extracted_value
+            )
+
+            # =========================
             # Update session state
+            # =========================
             session.collected_data = state_machine.collected_data
             session.current_step = state_machine.current_step_id
             session.last_activity_at = datetime.utcnow()
-            
-            agent_text_response = ""
-            # Handle different results
+
+            # =========================================================
+            # RETRY
+            # =========================================================
             if result == StepResult.RETRY:
-                agent_text_response = error or "Please try again."
+
                 session.retry_count += 1
+
+                agent_text_response = error or "Please try again."
 
                 if session.conversation_id:
                     await self.conv_service.add_message(
@@ -365,10 +390,14 @@ class AgentService:
                     "collected_data": state_machine.collected_data,
                     "progress": state_machine.get_progress()
                 }
-            
+
+            # =========================================================
+            # FAILED
+            # =========================================================
             elif result == StepResult.FAILED:
 
                 session.status = SessionStatus.FAILED
+
                 agent_text_response = f"Session failed: {error}"
 
                 if session.conversation_id:
@@ -384,17 +413,26 @@ class AgentService:
 
                 await self.db.commit()
 
-                logger.warning(f"Session {session_id} failed: {error}")
+                logger.warning(
+                    f"Session {session_id} failed: {error}"
+                )
 
                 return {
                     "message": agent_text_response,
+                    "current_step": current_step["id"],
+                    "step_prompt": current_step["prompt"],
                     "is_completed": False,
                     "failed": True
                 }
-            
+
+            # =========================================================
+            # SUCCESS
+            # =========================================================
             elif result == StepResult.SUCCESS:
 
+                # WORKFLOW COMPLETE
                 if not state_machine.current_step_id:
+
                     completion_response = await self._complete_session(
                         session,
                         agent,
@@ -414,12 +452,11 @@ class AgentService:
 
                     return completion_response
 
+                # MOVE TO NEXT STEP
                 next_step = state_machine.get_current_step()
 
                 agent_text_response = (
                     f"Great! {next_step['prompt']}"
-                    if next_step
-                    else "Task complete."
                 )
 
                 session.retry_count = 0
@@ -446,21 +483,32 @@ class AgentService:
                     "progress": state_machine.get_progress()
                 }
 
-            # Default fallback
+            # =========================================================
+            # FALLBACK
+            # =========================================================
             await self.db.commit()
+
             return {
-                "message": agent_text_response,
+                "message": "Unexpected workflow state",
                 "current_step": current_step["id"],
+                "step_prompt": current_step["prompt"],
                 "is_completed": False
             }
-            
+
         except ValueError:
             raise
+
         except Exception as e:
             await self.db.rollback()
-            logger.exception(f"Failed to process message for session {session_id}: {str(e)}")
-            raise ValueError(f"Failed to process message: {str(e)}")
-    
+
+            logger.exception(
+                f"Failed to process message for session {session_id}: {str(e)}"
+            )
+
+            raise ValueError(
+                f"Failed to process message: {str(e)}"
+            )
+        
     async def _complete_session(
         self, 
         session: AgentSession, 
@@ -520,12 +568,20 @@ class AgentService:
             )
             
             return {
-                "message": agent.completion_message or "Thank you! Your submission is complete.",
+                "message": (
+                    agent.completion_message
+                    or "Thank you! Your submission is complete."
+                ),
+
                 "current_step": None,
                 "step_prompt": None,
+
                 "is_completed": True,
+
                 "collected_data": state_machine.collected_data,
+
                 "actions_executed": action_results,
+
                 "session_id": session.id
             }
             

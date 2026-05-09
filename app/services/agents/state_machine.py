@@ -190,14 +190,7 @@ class AgentStateMachine:
         return current_step.get("next_step")
     
     def is_complete(self) -> bool:
-        """Check if workflow is complete"""
-        current_step = self.get_current_step()
-        if not current_step:
-            return True
-        
-        # Complete if current step has no next step
-        has_next = current_step.get("next_step") or current_step.get("conditional_next")
-        return not has_next
+        return self.current_step_id is None
     
     def get_progress(self) -> Dict[str, Any]:
         """Get current progress"""
