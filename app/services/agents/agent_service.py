@@ -7,6 +7,7 @@ from typing import Dict, Any, Optional, List
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from datetime import datetime, timedelta
+import uuid
 import logging
 
 from app.db.models.agent import Agent, AgentSession, AgentActionLog, SessionStatus
@@ -172,6 +173,29 @@ class AgentService:
                 logger.error(f"❌ Agent {agent_id} not found")
                 raise ValueError(f"Agent {agent_id} not found")
 
+            existing_session = await self.db.execute(
+                select(AgentSession).where(
+                    AgentSession.agent_id == agent_id,
+                    AgentSession.user_id == self.user.id if self.user else None,
+                    AgentSession.status == SessionStatus.IN_PROGRESS
+                )
+            )
+
+            existing_session = existing_session.scalar_one_or_none()
+
+            if existing_session:
+                logger.info(f"♻️ Reusing existing session: {existing_session.id}")
+
+                return {
+                    "session": existing_session,
+                    "conversation_id": existing_session.conversation_id,
+                    "welcome_message": agent.welcome_message or "Welcome back!",
+                    "current_step": None,
+                    "first_prompt": agent.welcome_message,
+                    "progress": 0,
+                    "is_completed": False
+                }
+            
             # Trace 2: Dynamic Conversation
             if not conversation_id:
                 logger.info("📝 No conversation_id provided. Creating new conversation...")
@@ -180,7 +204,7 @@ class AgentService:
                 
                 new_conv = await self.conv_service.create_conversation(
                     user_id=self.user.id,
-                    title=f"Chat with {agent.name}",
+                    title = f"{agent.name} • {datetime.utcnow().strftime('%Y-%m-%d %H:%M')} • {str(uuid.uuid4())[:4]}",
                     model_name=model_name
                 )
                 await self.db.flush() 
@@ -318,10 +342,22 @@ class AgentService:
             if result == StepResult.RETRY:
                 agent_text_response = error or "Please try again."
                 session.retry_count += 1
+
+                if session.conversation_id:
+                    await self.conv_service.add_message(
+                        conversation_id=int(session.conversation_id),
+                        role="assistant",
+                        content=agent_text_response,
+                        metadata={
+                            "agent_session_id": session.id,
+                            "is_retry": True
+                        }
+                    )
+
                 await self.db.commit()
-                
+
                 return {
-                    "message": error or agent.error_message or "Please try again.",
+                    "message": agent_text_response,
                     "current_step": current_step["id"],
                     "step_prompt": current_step["prompt"],
                     "is_completed": False,
@@ -331,44 +367,84 @@ class AgentService:
                 }
             
             elif result == StepResult.FAILED:
+
                 session.status = SessionStatus.FAILED
+                agent_text_response = f"Session failed: {error}"
+
+                if session.conversation_id:
+                    await self.conv_service.add_message(
+                        conversation_id=int(session.conversation_id),
+                        role="assistant",
+                        content=agent_text_response,
+                        metadata={
+                            "agent_session_id": session.id,
+                            "is_failed": True
+                        }
+                    )
+
                 await self.db.commit()
-                
+
                 logger.warning(f"Session {session_id} failed: {error}")
-                
+
                 return {
-                    "message": f"Session failed: {error}",
+                    "message": agent_text_response,
                     "is_completed": False,
                     "failed": True
                 }
             
             elif result == StepResult.SUCCESS:
-                # Check if workflow complete
-                if state_machine.is_complete():
-                    return await self._complete_session(session, agent, state_machine)
-                
-                # Move to next step
+
+                if not state_machine.current_step_id:
+                    completion_response = await self._complete_session(
+                        session,
+                        agent,
+                        state_machine
+                    )
+
+                    if session.conversation_id:
+                        await self.conv_service.add_message(
+                            conversation_id=int(session.conversation_id),
+                            role="assistant",
+                            content=completion_response["message"],
+                            metadata={
+                                "agent_session_id": session.id,
+                                "is_completion": True
+                            }
+                        )
+
+                    return completion_response
+
                 next_step = state_machine.get_current_step()
-                agent_text_response = f"Great! {next_step['prompt']}" if next_step else "Task complete."
-                session.retry_count = 0  # Reset retry count for new step
+
+                agent_text_response = (
+                    f"Great! {next_step['prompt']}"
+                    if next_step
+                    else "Task complete."
+                )
+
+                session.retry_count = 0
+
+                if session.conversation_id:
+                    await self.conv_service.add_message(
+                        conversation_id=int(session.conversation_id),
+                        role="assistant",
+                        content=agent_text_response,
+                        metadata={
+                            "agent_session_id": session.id,
+                            "is_agent_step": True
+                        }
+                    )
+
                 await self.db.commit()
-                
+
                 return {
-                    "message": f"Great! {next_step['prompt']}",
+                    "message": agent_text_response,
                     "current_step": next_step["id"],
                     "step_prompt": next_step["prompt"],
                     "is_completed": False,
                     "collected_data": state_machine.collected_data,
                     "progress": state_machine.get_progress()
                 }
-            
-            if session.conversation_id and agent_text_response:
-                await self.conv_service.add_message(
-                    conversation_id=int(session.conversation_id),
-                    role="assistant",
-                    content=agent_text_response,
-                    metadata={"agent_session_id": session.id, "is_agent_step": True}
-                )
 
             # Default fallback
             await self.db.commit()
@@ -445,6 +521,8 @@ class AgentService:
             
             return {
                 "message": agent.completion_message or "Thank you! Your submission is complete.",
+                "current_step": None,
+                "step_prompt": None,
                 "is_completed": True,
                 "collected_data": state_machine.collected_data,
                 "actions_executed": action_results,

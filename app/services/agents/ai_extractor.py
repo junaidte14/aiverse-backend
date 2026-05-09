@@ -145,11 +145,15 @@ Response: 3"""
             response = await provider.chat(
                 model=self.model,
                 messages=messages,
-                temperature=0.1,  # Low temperature for deterministic extraction
+                temperature=0.1,
                 max_tokens=100
             )
-            
-            extracted = response.content.strip()
+
+            if not response or not getattr(response, "content", None):
+                logger.error("AI extraction returned empty response")
+                return None
+
+            extracted = response.content.strip() if response.content else ""
             
             if extracted == "NOT_FOUND" or not extracted:
                 return None

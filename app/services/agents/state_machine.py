@@ -57,9 +57,17 @@ class AgentStateMachine:
     
     def get_current_step(self) -> Optional[Dict[str, Any]]:
         """Get current step configuration"""
+        if not self.steps:
+            logger.error("AgentStateMachine has no steps configured")
+            return None
+
         if not self.current_step_id:
             self.current_step_id = self.start_step_id
-        
+
+        if not self.current_step_id:
+            logger.error("No valid start_step_id found")
+            return None
+
         return self.steps.get(self.current_step_id)
     
     def process_user_input(
@@ -78,8 +86,15 @@ class AgentStateMachine:
             (result, error_message)
         """
         step = self.get_current_step()
-        if not step:
-            return StepResult.FAILED, "No current step"
+
+        if step is None:
+            logger.error("process_user_input: step is None (invalid workflow state)")
+            return StepResult.FAILED, "Workflow configuration error"
+
+        field = step.get("field")
+        if not field:
+            logger.error(f"Step missing 'field': {step}")
+            return StepResult.FAILED, "Invalid step configuration"
         
         # Use AI-extracted value if available and step has ai_extract enabled
         value = ai_extracted_value if (step.get("ai_extract") and ai_extracted_value) else user_input
@@ -102,66 +117,65 @@ class AgentStateMachine:
         # Move to next step
         next_step_id = self._determine_next_step(step, value)
         
-        if next_step_id:
-            self.current_step_id = next_step_id
-            return StepResult.SUCCESS, None
-        else:
-            # Workflow complete
-            return StepResult.SUCCESS, None
+        self.current_step_id = next_step_id
+        return StepResult.SUCCESS, None
     
     def _validate_value(self, value: Any, step: Dict[str, Any]) -> tuple[bool, Optional[str]]:
         """
         Validate value against step validation rules
-        
+
         Returns:
             (is_valid, error_message)
         """
-        validation = step.get("validation", {})
-        
+
+        validation = step.get("validation") or {}
+
         # Required check
         if step.get("required") and not value:
             return False, "This field is required"
-        
-        # Type-specific validation
+
         field_type = step.get("field_type", "text")
-        
+
         if field_type == "email":
-            if not re.match(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$", str(value)):
+            if not re.match(
+                r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$",
+                str(value)
+            ):
                 return False, "Please provide a valid email address"
-        
+
         elif field_type == "phone":
-            # Simple phone validation
             digits = re.sub(r'\D', '', str(value))
             if len(digits) < 10:
                 return False, "Please provide a valid phone number"
-        
+
         elif field_type == "number":
             try:
                 num_value = float(value)
+
                 if validation.get("min_value") and num_value < validation["min_value"]:
                     return False, f"Value must be at least {validation['min_value']}"
+
                 if validation.get("max_value") and num_value > validation["max_value"]:
                     return False, f"Value must be at most {validation['max_value']}"
+
             except ValueError:
                 return False, "Please provide a valid number"
-        
-        # String length validation
+
         if isinstance(value, str):
             if validation.get("min_length") and len(value) < validation["min_length"]:
                 return False, f"Must be at least {validation['min_length']} characters"
+
             if validation.get("max_length") and len(value) > validation["max_length"]:
                 return False, f"Must be at most {validation['max_length']} characters"
-        
-        # Pattern validation
+
         if validation.get("pattern"):
             if not re.match(validation["pattern"], str(value)):
                 return False, "Invalid format"
-        
-        # Options validation (select field)
+
         if validation.get("options"):
             if value not in validation["options"]:
                 return False, f"Please choose from: {', '.join(validation['options'])}"
-        
+
         return True, None
     
     def _determine_next_step(self, current_step: Dict[str, Any], value: Any) -> Optional[str]:
@@ -173,7 +187,6 @@ class AgentStateMachine:
             if next_step:
                 return next_step
         
-        # Default next step
         return current_step.get("next_step")
     
     def is_complete(self) -> bool:

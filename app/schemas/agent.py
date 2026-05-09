@@ -150,9 +150,20 @@ class AgentMessage(BaseModel):
 
 class AgentMessageResponse(BaseModel):
     """Agent's response to user"""
+
     message: str
-    current_step: Optional[str]
-    step_prompt: Optional[str]
+
+    current_step: Optional[str] = None
+    step_prompt: Optional[str] = None
+
     is_completed: bool
+
     collected_data: Optional[Dict[str, Any]] = None
-    next_action: Optional[str] = None  # "continue", "completed", "failed"
+    next_action: Optional[str] = None
+
+    retry: Optional[bool] = None
+    failed: Optional[bool] = None
+    progress: Optional[Dict[str, Any]] = None
+
+    actions_executed: Optional[List[Dict[str, Any]]] = None
+    session_id: Optional[int] = None
