@@ -161,87 +161,87 @@ class AgentService:
         result = await self.db.execute(query)
         return list(result.scalars().all())
     
-    async def start_session(
-        self,
-        agent_id: int,
-        conversation_id: Optional[str] = None,
-        user_id: Optional[int] = None
-    ) -> Dict[str, Any]:
-        """
-        Start new agent session with proper transaction handling
-        
-        Args:
-            agent_id: Agent ID
-            conversation_id: Optional conversation ID for tracking
-            user_id: Optional user ID for logged-in users
-            
-        Returns:
-            Dict with session details and first prompt
-        """
-        try:
-            # Load agent configuration
-            agent = await self.get_agent(agent_id)
-            
-            # Validate agent is active
-            if agent.status != "active":
-                raise ValueError(f"Agent '{agent.name}' is not active")
-            
-            # Initialize state machine
-            state_machine = AgentStateMachine(agent.config)
-            first_step = state_machine.get_current_step()
+    # app/services/agents/agent_service.py
 
-            # Create session
+    async def start_session(self, agent_id: int, conversation_id: Optional[int] = None, model_name: str = "default") -> Dict[str, Any]:
+        logger.info(f"🚀 Starting agent session: agent_id={agent_id}, conv_id={conversation_id}")
+        try:
+            # Trace 1: Fetch Agent
+            agent = await self.get_agent(agent_id)
+            if not agent:
+                logger.error(f"❌ Agent {agent_id} not found")
+                raise ValueError(f"Agent {agent_id} not found")
+
+            # Trace 2: Dynamic Conversation
+            if not conversation_id:
+                logger.info("📝 No conversation_id provided. Creating new conversation...")
+                if not self.user:
+                    raise ValueError("User required to create agent conversation")
+                
+                new_conv = await self.conv_service.create_conversation(
+                    user_id=self.user.id,
+                    title=f"Chat with {agent.name}",
+                    model_name=model_name
+                )
+                await self.db.flush() 
+                conversation_id = new_conv.id
+                logger.info(f"✅ Created conversation: {conversation_id}")
+
+            steps = agent.steps_config
+            first_step = steps[0] if steps else None
+            
+            # Session Creation
             session = AgentSession(
                 agent_id=agent_id,
                 conversation_id=conversation_id,
-                user_id=user_id,
-                current_step=first_step["id"] if first_step else None,
+                user_id=self.user.id if self.user else None,
                 status=SessionStatus.IN_PROGRESS,
+                current_step=first_step.get("id") if first_step else None, 
                 collected_data={},
-                retry_count=0,
-                started_at=datetime.utcnow(),
-                last_activity_at=datetime.utcnow()
+                session_metadata={}
             )
-
             self.db.add(session)
-            await self.db.commit()
-            await self.db.refresh(session)
+            await self.db.flush()
+            logger.info(f"✅ Created agent session: {session.id}")
 
-            logger.info(
-                f"Started session {session.id} for agent '{agent.name}' (ID: {agent.id})",
-                extra={
-                    "session_id": session.id,
-                    "agent_id": agent_id,
-                    "conversation_id": conversation_id
-                }
+            # State Machine & Welcome Message
+            state_machine = AgentStateMachine(agent.config)
+            if first_step:
+                state_machine.current_step_id = first_step["id"]
+
+            current_step = state_machine.get_current_step()
+            welcome_msg = current_step["prompt"] if current_step else "Hello! How can I help?"
+
+            # Trace 5: Persistence
+            await self.conv_service.add_message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=welcome_msg,
+                metadata={"agent_session_id": session.id, "is_initial": True}
             )
 
-            first_prompt = first_step["prompt"] if first_step else None
-            if conversation_id and first_prompt:
-                await self.conv_service.add_message(
-                    conversation_id=int(conversation_id),
-                    role="assistant",
-                    content=first_prompt,
-                    metadata={"agent_session_id": session.id, "is_initial": True}
-                )
-                await self.db.commit()
-                
+            await self.db.commit()
+            logger.info("🏁 Session start transaction committed successfully")
+            
+            # Trace 6: Return Mapping (Crucial for FastAPI Schema)
             return {
                 "session": session,
-                "welcome_message": agent.welcome_message,
-                "first_prompt": first_prompt,
-                "current_step": first_step["id"] if first_step else None,
-                "progress": state_machine.get_progress(),
-                "is_completed": False,
+                "conversation_id": conversation_id,
+                "welcome_message": welcome_msg,
+                "current_step": first_step,
+                "first_prompt": welcome_msg, # Mapping for schema compatibility
+                "progress": 0,
+                "is_completed": False
             }
-            
-        except ValueError:
-            raise
         except Exception as e:
             await self.db.rollback()
-            logger.exception(f"Failed to start session for agent {agent_id}: {str(e)}")
-            raise ValueError(f"Failed to start agent session: {str(e)}")
-    
+            logger.exception(
+                f"💥 Failed to start session | "
+                f"agent_id={agent_id} "
+                f"conversation_id={conversation_id}"
+            )
+            raise
+            
     async def process_message(
         self, 
         session_id: int, 

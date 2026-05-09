@@ -59,6 +59,11 @@ class Conversation(Base):
         cascade="all, delete-orphan",
         order_by="Message.created_at",
     )
+    agent_sessions = relationship(
+        "AgentSession",
+        back_populates="conversation",
+        cascade="all, delete-orphan"
+    )
 
     def __repr__(self) -> str:
         return f"<Conversation(id={self.id}, title='{self.title}', user_id={self.user_id})>"

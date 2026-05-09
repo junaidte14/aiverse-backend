@@ -4,59 +4,123 @@ FastAPI AI Backend - Main Application
 Updated with JWT authentication
 """
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.exceptions import RequestValidationError
-from pydantic import ValidationError
+import logging
+import traceback
+
 from contextlib import asynccontextmanager
 
-from app.core.config import settings
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import ValidationError
+
 from app.api.v1.api import api_router
-from app.core.exceptions import AppException
+from app.core.config import settings
 from app.core.error_handlers import (
     app_exception_handler,
-    validation_exception_handler,
     generic_exception_handler,
+    validation_exception_handler,
 )
-from app.middleware.logging_middleware import LoggingMiddleware
-from app.middleware.performance_middleware import PerformanceMiddleware
-from app.utils.logger import logger
+from app.core.exceptions import AppException
 from app.db.session import close_db
 from app.db.utils import check_database_connection, get_database_info
+from app.middleware.logging_middleware import LoggingMiddleware
+from app.middleware.performance_middleware import PerformanceMiddleware
 from app.services.rag.lightweight_embeddings import get_embedding_function
+from app.utils.logger import logger
 
+
+# =========================================================
+# GLOBAL LOGGING CONFIGURATION
+# =========================================================
+
+logging.basicConfig(
+    level=logging.DEBUG if settings.DEBUG else logging.INFO,
+    format=(
+        "%(asctime)s | "
+        "%(levelname)s | "
+        "%(name)s | "
+        "%(message)s"
+    ),
+)
+
+# Reduce noisy third-party logs
+logging.getLogger("uvicorn.access").setLevel(logging.INFO)
+logging.getLogger("sqlalchemy.engine").setLevel(logging.INFO)
+
+# Enable SQLAlchemy debug logs if needed
+# logging.getLogger("sqlalchemy.engine").setLevel(logging.DEBUG)
+logging.getLogger("httpcore").disabled = True
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan events"""
 
+    print("\n================================================")
     print(f"🚀 Starting {settings.APP_NAME} v{settings.APP_VERSION}")
     print(f"📝 Environment: {settings.ENVIRONMENT}")
     print(f"🔧 Debug mode: {settings.DEBUG}")
+    print("================================================\n")
 
-    # Pre-load Embedding Model (The "Warm-up")
-    print("🧠 Initializing AI models...")
-    # This triggers the LightweightEmbeddings().__new__ logic
-    get_embedding_function() 
-    #print("✅ Embedding model loaded and ready")
+    try:
+        # =========================================================
+        # PRELOAD EMBEDDING MODEL
+        # =========================================================
 
-    # Check database connection
-    db_connected = await check_database_connection()
-    if db_connected:
-        print("✅ Database connection successful")
-        #db_info = await get_database_info()
-        #print(f"📊 PostgreSQL version: {db_info.get('version', 'unknown')}")
-    else:
-        print("❌ Database connection failed!")
+        print("🧠 Initializing AI models...")
+        get_embedding_function()
+        print("✅ Embedding model loaded")
 
-    #print(f"📚 API Docs: http://{settings.HOST}:{settings.PORT}/docs")
+        # =========================================================
+        # DATABASE CHECK
+        # =========================================================
+
+        print("🔍 Checking database connection...")
+
+        db_connected = await check_database_connection()
+
+        if db_connected:
+            print("✅ Database connection successful")
+
+            try:
+                db_info = await get_database_info()
+                print(
+                    f"📊 PostgreSQL version: "
+                    f"{db_info.get('version', 'unknown')}"
+                )
+            except Exception:
+                print("⚠️ Could not retrieve database info")
+
+        else:
+            print("❌ Database connection failed!")
+
+        print("\n================================================")
+        print("✅ APPLICATION STARTUP COMPLETE")
+        print("================================================\n")
+
+    except Exception as e:
+
+        print("\n================================================")
+        print("💥 STARTUP FAILURE")
+        print(f"TYPE: {type(e).__name__}")
+        print(f"ERROR: {repr(e)}")
+        print("TRACEBACK:")
+        traceback.print_exc()
+        print("================================================\n")
+
+        raise
 
     yield
 
-    # Shutdown
-    logger.info("Application shutdown", extra={"app_name": settings.APP_NAME})
+    print("\n================================================")
     print(f"👋 Shutting down {settings.APP_NAME}")
-    #await close_db()
+    print("================================================\n")
+
+    try:
+        await close_db()
+        print("✅ Database connections closed")
+    except Exception as e:
+        print(f"⚠️ Failed to close database cleanly: {e}")
 
 
 def create_application() -> FastAPI:
@@ -104,7 +168,42 @@ def create_application() -> FastAPI:
         lifespan=lifespan,
     )
 
-    # Middleware
+    # =========================================================
+    # DEBUG REQUEST/RESPONSE MIDDLEWARE
+    # =========================================================
+
+    @app.middleware("http")
+    async def debug_requests(request: Request, call_next):
+
+        print("\n================================================")
+        print(f"🚀 REQUEST: {request.method} {request.url}")
+        print("================================================")
+
+        try:
+            response = await call_next(request)
+
+            print("\n================================================")
+            print(f"✅ RESPONSE STATUS: {response.status_code}")
+            print("================================================\n")
+
+            return response
+
+        except Exception as e:
+
+            print("\n================================================")
+            print("💥 MIDDLEWARE CAUGHT EXCEPTION")
+            print(f"TYPE: {type(e).__name__}")
+            print(f"ERROR: {repr(e)}")
+            print("TRACEBACK:")
+            traceback.print_exc()
+            print("================================================\n")
+
+            raise
+
+    # =========================================================
+    # CORS
+    # =========================================================
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -115,19 +214,60 @@ def create_application() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    #app.add_middleware(PerformanceMiddleware, slow_request_threshold=1.0)
-    #app.add_middleware(LoggingMiddleware)
 
-    # Exception Handlers
-    app.add_exception_handler(AppException, app_exception_handler)
-    app.add_exception_handler(RequestValidationError, validation_exception_handler)
-    app.add_exception_handler(ValidationError, validation_exception_handler)
-    app.add_exception_handler(Exception, generic_exception_handler)
+    # =========================================================
+    # CUSTOM MIDDLEWARE
+    # =========================================================
 
-    # Routers
-    app.include_router(api_router, prefix=settings.API_V1_PREFIX)
+    # app.add_middleware(
+    #     PerformanceMiddleware,
+    #     slow_request_threshold=1.0
+    # )
+
+    # app.add_middleware(LoggingMiddleware)
+
+    # =========================================================
+    # EXCEPTION HANDLERS
+    # =========================================================
+
+    app.add_exception_handler(
+        AppException,
+        app_exception_handler
+    )
+
+    app.add_exception_handler(
+        RequestValidationError,
+        validation_exception_handler
+    )
+
+    app.add_exception_handler(
+        ValidationError,
+        validation_exception_handler
+    )
+
+    app.add_exception_handler(
+        Exception,
+        generic_exception_handler
+    )
+
+    # =========================================================
+    # ROUTERS
+    # =========================================================
+
+    app.include_router(
+        api_router,
+        prefix=settings.API_V1_PREFIX
+    )
+
+    print("\n================================================")
+    print("✅ FastAPI application created successfully")
+    print("================================================\n")
 
     return app
 
+
+# =========================================================
+# APPLICATION INSTANCE
+# =========================================================
 
 app = create_application()

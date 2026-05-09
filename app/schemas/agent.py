@@ -110,14 +110,14 @@ class AgentResponse(BaseModel):
 class SessionCreate(BaseModel):
     """Create agent session"""
     agent_id: int
-    conversation_id: Optional[str] = None
+    conversation_id: Optional[int] = None
     user_id: Optional[int] = None
 
 
 class SessionResponse(BaseModel):
     id: int
     agent_id: int
-    conversation_id: Optional[str]
+    conversation_id: Optional[int]
     status: SessionStatus
     current_step: Optional[str]
     collected_data: Dict[str, Any] = Field(default_factory=dict)
@@ -126,7 +126,7 @@ class SessionResponse(BaseModel):
     completed_at: Optional[datetime]
     welcome_message: Optional[str] = None
     first_prompt: Optional[str] = None
-    progress: Optional[dict] = None
+    progress: Optional[int] = None
     is_completed: bool = False
 
     class Config:

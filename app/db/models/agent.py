@@ -84,6 +84,12 @@ class Agent(Base):
     
     # Configuration
     config = Column(JSON, nullable=False)
+
+    @property
+    def steps_config(self):
+        """Helper to access steps directly from config dict"""
+        return self.config.get("steps", [])
+    
     # Example config structure:
     # {
     #     "steps": [
@@ -136,7 +142,10 @@ class AgentSession(Base):
     
     # References
     agent_id = Column(Integer, ForeignKey("agents.id"), nullable=False)
-    conversation_id = Column(String(36), nullable=True, index=True)
+    conversation_id = Column(Integer, ForeignKey(
+        "conversations.id",
+        ondelete="CASCADE"
+    ), nullable=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True)  # For logged-in users
     
     # Session State
@@ -164,6 +173,10 @@ class AgentSession(Base):
     
     # Relationships
     agent = relationship("Agent", back_populates="sessions")
+    conversation = relationship(
+        "Conversation",
+        back_populates="agent_sessions"
+    )
     actions = relationship("AgentActionLog", back_populates="session", cascade="all, delete-orphan")
 
 

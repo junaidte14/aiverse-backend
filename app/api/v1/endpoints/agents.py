@@ -146,36 +146,41 @@ async def delete_agent(
 
 # ==================== AGENT SESSIONS ====================
 
+import traceback
+import logging
+
+logger = logging.getLogger(__name__)
+
 @router.post("/sessions", response_model=SessionResponse)
 async def start_session(
     session_data: SessionCreate,
     db: AsyncSession = Depends(get_db),
     current_user: Optional[User] = Depends(get_current_active_user)
 ):
-    """
-    Start a new agent session
-    
-    Creates a new session and returns the welcome message with first prompt
-    """
+    logger.info(
+        f"🚀 SESSION START REQUEST | "
+        f"agent_id={session_data.agent_id} "
+        f"conversation_id={session_data.conversation_id}"
+    )
+
     service = AgentService(db, user=current_user)
 
     try:
-        # Call start_session with correct parameters
         session_result = await service.start_session(
             agent_id=session_data.agent_id,
-            conversation_id=str(session_data.conversation_id) if session_data.conversation_id else None,
-            user_id=current_user.id if current_user else None
+            conversation_id=session_data.conversation_id,
         )
 
-        # Extract session object and metadata
+        logger.info("✅ SESSION START SUCCESS")
+
         session = session_result["session"]
 
         return SessionResponse(
             id=session.id,
             agent_id=session.agent_id,
-            conversation_id=session.conversation_id,
+            conversation_id=session_result["conversation_id"],
             status=session.status,
-            current_step=session_result["current_step"],
+            current_step=session.current_step,
             collected_data=session.collected_data,
             retry_count=session.retry_count,
             started_at=session.started_at,
@@ -186,12 +191,15 @@ async def start_session(
             is_completed=session_result["is_completed"]
         )
 
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        await db.rollback()
-        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
-          
+        logger.exception("💥 SESSION START ROUTE FAILED")
+
+        return {
+            "error_type": type(e).__name__,
+            "error": str(e),
+            "traceback": traceback.format_exc()
+        }
+    
 @router.post("/sessions/{session_id}/message", response_model=AgentMessageResponse)
 async def process_message(
     session_id: int,
