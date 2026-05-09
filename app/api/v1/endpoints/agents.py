@@ -1,5 +1,5 @@
 """
-Agent API Endpoints
+Agent API Endpoints - PRODUCTION READY
 """
 
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
@@ -38,7 +38,6 @@ async def create_agent(
     service = AgentService(db, current_user)
     
     try:
-        print(agent_data)
         agent = await service.create_agent(agent_data.model_dump())
         
         # Get stats
@@ -153,38 +152,45 @@ async def start_session(
     db: AsyncSession = Depends(get_db),
     current_user: Optional[User] = Depends(get_current_active_user)
 ):
+    """
+    Start a new agent session
+    
+    Creates a new session and returns the welcome message with first prompt
+    """
     service = AgentService(db, user=current_user)
 
     try:
-        session = await service.start_session(
+        # Call start_session with correct parameters
+        session_result = await service.start_session(
             agent_id=session_data.agent_id,
-            conversation_id=(
-                str(session_data.conversation_id)
-                if session_data.conversation_id
-                else None
-            ),
+            conversation_id=str(session_data.conversation_id) if session_data.conversation_id else None,
             user_id=current_user.id if current_user else None
         )
 
-        return {
-            "id": session["session"].id,
-            "agent_id": session["session"].agent_id,
-            "conversation_id": session["session"].conversation_id,
-            "status": session["session"].status,
-            "current_step": session["current_step"],
-            "collected_data": session["session"].collected_data,
-            "started_at": session["session"].started_at,
-            "last_activity_at": session["session"].last_activity_at,
-            "completed_at": session["session"].completed_at,
-            "welcome_message": session["welcome_message"],
-            "first_prompt": session["first_prompt"],
-            "progress": session["progress"],
-            "is_completed": session["is_completed"],
-        }
+        # Extract session object and metadata
+        session = session_result["session"]
 
+        return SessionResponse(
+            id=session.id,
+            agent_id=session.agent_id,
+            conversation_id=session.conversation_id,
+            status=session.status,
+            current_step=session_result["current_step"],
+            collected_data=session.collected_data,
+            retry_count=session.retry_count,
+            started_at=session.started_at,
+            completed_at=session.completed_at,
+            welcome_message=session_result["welcome_message"],
+            first_prompt=session_result["first_prompt"],
+            progress=session_result["progress"],
+            is_completed=session_result["is_completed"]
+        )
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         await db.rollback()
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
           
 @router.post("/sessions/{session_id}/message", response_model=AgentMessageResponse)
 async def process_message(
@@ -222,7 +228,17 @@ async def get_session(
     
     try:
         session = await service.get_session(session_id)
-        return SessionResponse(**session.__dict__)
+        return SessionResponse(
+            id=session.id,
+            agent_id=session.agent_id,
+            conversation_id=session.conversation_id,
+            status=session.status,
+            current_step=session.current_step,
+            collected_data=session.collected_data,
+            retry_count=session.retry_count,
+            started_at=session.started_at,
+            completed_at=session.completed_at
+        )
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 

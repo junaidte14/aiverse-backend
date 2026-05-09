@@ -35,7 +35,7 @@ async def lifespan(app: FastAPI):
     print(f"🔧 Debug mode: {settings.DEBUG}")
 
     # Pre-load Embedding Model (The "Warm-up")
-    #print("🧠 Initializing AI models...")
+    print("🧠 Initializing AI models...")
     # This triggers the LightweightEmbeddings().__new__ logic
     get_embedding_function() 
     #print("✅ Embedding model loaded and ready")
@@ -44,19 +44,19 @@ async def lifespan(app: FastAPI):
     db_connected = await check_database_connection()
     if db_connected:
         print("✅ Database connection successful")
-        db_info = await get_database_info()
-        print(f"📊 PostgreSQL version: {db_info.get('version', 'unknown')}")
+        #db_info = await get_database_info()
+        #print(f"📊 PostgreSQL version: {db_info.get('version', 'unknown')}")
     else:
         print("❌ Database connection failed!")
 
-    print(f"📚 API Docs: http://{settings.HOST}:{settings.PORT}/docs")
+    #print(f"📚 API Docs: http://{settings.HOST}:{settings.PORT}/docs")
 
     yield
 
     # Shutdown
     logger.info("Application shutdown", extra={"app_name": settings.APP_NAME})
     print(f"👋 Shutting down {settings.APP_NAME}")
-    await close_db()
+    #await close_db()
 
 
 def create_application() -> FastAPI:

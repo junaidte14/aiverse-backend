@@ -1,6 +1,6 @@
 """
 Agent Service - Core orchestration for conversational agents
-PRODUCTION-READY VERSION with enhanced error handling
+PRODUCTION-READY VERSION - COMPLETE FIX
 """
 
 from typing import Dict, Any, Optional, List
@@ -15,6 +15,7 @@ from app.db.models.user import User
 from app.services.agents.state_machine import AgentStateMachine, StepResult
 from app.services.agents.actions import ActionRegistry
 from app.services.agents.ai_extractor import AIValueExtractor
+from app.services.conversation_service import ConversationService
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +34,10 @@ class AgentService:
             user: Current user (optional for guest sessions)
         """
         self.db = db
+        self.user = user
         self.user_id = user.id if user else None
         self.ai_extractor = AIValueExtractor()
+        self.conv_service = ConversationService(db)
     
     async def create_agent(self, agent_data: Dict[str, Any]) -> Agent:
         """
@@ -69,7 +72,7 @@ class AgentService:
             result = await self.db.execute(
                 select(Agent).where(
                     Agent.id == agent_id,
-                    Agent.user_id == self.user.id
+                    Agent.user_id == self.user_id
                 )
             )
             agent = result.scalar_one_or_none()
@@ -102,7 +105,7 @@ class AgentService:
             result = await self.db.execute(
                 select(Agent).where(
                     Agent.id == agent_id,
-                    Agent.user_id == self.user.id
+                    Agent.user_id == self.user_id
                 )
             )
             agent = result.scalar_one_or_none()
@@ -135,57 +138,110 @@ class AgentService:
         
         return agent
     
-    async def list_agents(self, status: Optional[str] = None):
+    async def list_agents(
+        self, 
+        user_id: Optional[int] = None,
+        status: Optional[str] = None
+    ) -> List[Agent]:
+        """List agents with optional filters"""
         query = select(Agent)
-        if self.user_id:
-            # Now self.user_id is an integer, so this query will work perfectly
+        
+        if user_id:
+            query = query.where(Agent.user_id == user_id)
+        elif self.user_id:
             query = query.where(Agent.user_id == self.user_id)
         
         if status:
-            query = query.where(Agent.status == status)
-            
+            # Handle both string "active" and Enum AgentStatus.ACTIVE
+            status_val = status.value if hasattr(status, "value") else str(status).lower()
+            query = query.where(Agent.status == status_val)
+        
+        query = query.order_by(Agent.created_at.desc())
+        
         result = await self.db.execute(query)
-        return result.scalars().all()
+        return list(result.scalars().all())
     
-    async def start_session(self, agent_id: int, conversation_id: Optional[str] = None) -> Dict[str, Any]:
+    async def start_session(
+        self,
+        agent_id: int,
+        conversation_id: Optional[str] = None,
+        user_id: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """
+        Start new agent session with proper transaction handling
+        
+        Args:
+            agent_id: Agent ID
+            conversation_id: Optional conversation ID for tracking
+            user_id: Optional user ID for logged-in users
+            
+        Returns:
+            Dict with session details and first prompt
+        """
         try:
-            # 1. Verify Agent Exists
-            agent = await self.db.get(Agent, agent_id)
-            if not agent:
-                raise ValueError(f"Agent {agent_id} not found")
+            # Load agent configuration
+            agent = await self.get_agent(agent_id)
+            
+            # Validate agent is active
+            if agent.status != "active":
+                raise ValueError(f"Agent '{agent.name}' is not active")
+            
+            # Initialize state machine
+            state_machine = AgentStateMachine(agent.config)
+            first_step = state_machine.get_current_step()
 
-            # 2. Create the Session
-            # Ensure self.user_id is an integer (fixed from previous error)
+            # Create session
             session = AgentSession(
                 agent_id=agent_id,
-                user_id=self.user_id,
                 conversation_id=conversation_id,
+                user_id=user_id,
+                current_step=first_step["id"] if first_step else None,
                 status=SessionStatus.IN_PROGRESS,
-                current_step="step_1", # Initialize at the first step
-                started_at=datetime.utcnow()
+                collected_data={},
+                retry_count=0,
+                started_at=datetime.utcnow(),
+                last_activity_at=datetime.utcnow()
             )
-            
+
             self.db.add(session)
             await self.db.commit()
             await self.db.refresh(session)
 
-            # 3. Trigger the "Welcome" flow
-            # Use the agent's pre-configured welcome message
-            welcome_text = agent.welcome_message or "Hello! How can I help you today?"
+            logger.info(
+                f"Started session {session.id} for agent '{agent.name}' (ID: {agent.id})",
+                extra={
+                    "session_id": session.id,
+                    "agent_id": agent_id,
+                    "conversation_id": conversation_id
+                }
+            )
 
+            first_prompt = first_step["prompt"] if first_step else None
+            if conversation_id and first_prompt:
+                await self.conv_service.add_message(
+                    conversation_id=int(conversation_id),
+                    role="assistant",
+                    content=first_prompt,
+                    metadata={"agent_session_id": session.id, "is_initial": True}
+                )
+                await self.db.commit()
+                
             return {
                 "session": session,
-                "initial_response": {
-                    "message": welcome_text,
-                    "current_step": "step_1",
-                    "is_completed": False
-                }
+                "welcome_message": agent.welcome_message,
+                "first_prompt": first_prompt,
+                "current_step": first_step["id"] if first_step else None,
+                "progress": state_machine.get_progress(),
+                "is_completed": False,
             }
+            
+        except ValueError:
+            raise
         except Exception as e:
             await self.db.rollback()
-            logger.error(f"Session creation failed: {str(e)}")
-            raise # FastAPI will convert this to a 400/500 if caught properly
-        
+            logger.exception(f"Failed to start session for agent {agent_id}: {str(e)}")
+            raise ValueError(f"Failed to start agent session: {str(e)}")
+    
     async def process_message(
         self, 
         session_id: int, 
@@ -207,13 +263,20 @@ class AgentService:
                 select(AgentSession).where(AgentSession.id == session_id)
             )
             session = result.scalar_one_or_none()
-                        
+            
             if not session:
                 raise ValueError(f"Session {session_id} not found")
             
             if session.status != SessionStatus.IN_PROGRESS:
                 raise ValueError(f"Session is {session.status}, cannot process messages")
             
+            if session.conversation_id:
+                await self.conv_service.add_message(
+                    conversation_id=int(session.conversation_id),
+                    role="user",
+                    content=user_message
+                )
+
             # Load agent
             agent = await self.get_agent(session.agent_id)
             
@@ -221,20 +284,12 @@ class AgentService:
             state_machine = AgentStateMachine(agent.config)
             state_machine.current_step_id = session.current_step
             state_machine.collected_data = session.collected_data or {}
-            state_machine.retry_counts = getattr(session, 'retry_counts', {})
+            state_machine.retry_counts = {}
             
             current_step = state_machine.get_current_step()
             
             if not current_step:
                 return await self._complete_session(session, agent, state_machine)
-            
-            if user_message == "__INIT__":
-                await self.db.commit()
-                return {
-                    "message": current_step["prompt"],
-                    "current_step": current_step["id"],
-                    "is_completed": False,
-                }
             
             # Extract value using AI if enabled
             extracted_value = None
@@ -258,8 +313,10 @@ class AgentService:
             session.current_step = state_machine.current_step_id
             session.last_activity_at = datetime.utcnow()
             
+            agent_text_response = ""
             # Handle different results
             if result == StepResult.RETRY:
+                agent_text_response = error or "Please try again."
                 session.retry_count += 1
                 await self.db.commit()
                 
@@ -292,6 +349,7 @@ class AgentService:
                 
                 # Move to next step
                 next_step = state_machine.get_current_step()
+                agent_text_response = f"Great! {next_step['prompt']}" if next_step else "Task complete."
                 session.retry_count = 0  # Reset retry count for new step
                 await self.db.commit()
                 
@@ -304,10 +362,18 @@ class AgentService:
                     "progress": state_machine.get_progress()
                 }
             
+            if session.conversation_id and agent_text_response:
+                await self.conv_service.add_message(
+                    conversation_id=int(session.conversation_id),
+                    role="assistant",
+                    content=agent_text_response,
+                    metadata={"agent_session_id": session.id, "is_agent_step": True}
+                )
+
             # Default fallback
             await self.db.commit()
             return {
-                "message": agent.error_message or "I didn't understand. Please try again.",
+                "message": agent_text_response,
                 "current_step": current_step["id"],
                 "is_completed": False
             }
