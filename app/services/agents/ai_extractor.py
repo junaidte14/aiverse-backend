@@ -12,6 +12,18 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+EXCLUDED_SUMMARY_FIELDS = {
+    "session_id",
+    "conversation_id",
+    "internal_notes",
+    "debug_info",
+    "metadata",
+    "raw_response",
+    "system_prompt",
+    "token_usage",
+    "created_at",
+    "updated_at",
+}
 
 class AIValueExtractor:
     """
@@ -98,59 +110,129 @@ class AIValueExtractor:
         
         return None
     
-    async def generate_summary(self, agent_name: str, collected_data: dict) -> str:
+    def _clean_summary_data(self, data: dict) -> dict:
         """
-        Generate a clean human-readable summary using Groq
+        Remove empty/internal fields before summary generation
+        """
+
+        cleaned = {}
+
+        for key, value in data.items():
+
+            if key in EXCLUDED_SUMMARY_FIELDS:
+                continue
+
+            if value in [None, "", [], {}, "null"]:
+                continue
+
+            cleaned[key] = value
+
+        return cleaned
+
+    async def generate_summary(
+        self,
+        agent_type: str,
+        agent_name: str,
+        collected_data: dict
+    ) -> str:
+        """
+        Generate dynamic AI summary based on agent type
         """
 
         try:
-            prompt = f"""
-    You are a professional assistant that summarizes structured form data.
 
-    Agent: {agent_name}
-
-    Convert this into a short human-readable summary.
-
-    Rules:
-    - Do NOT output JSON
-    - Do NOT repeat keys like "customer_name:"
-    - Write natural language
-    - Keep it 3–6 lines max
-    - Make it professional and clear
-
-    DATA:
-    {json.dumps(collected_data, indent=2)}
-    """
-
+            from app.services.agents.summary_prompts import SUMMARY_PROMPTS
             from app.services.ai.groq_provider import GroqProvider
+            from app.services.ai.base_provider import ChatMessage
+
+            # =========================
+            # CLEAN DATA
+            # =========================
+
+            cleaned_data = self._clean_summary_data(collected_data)
+
+            if not cleaned_data:
+                return "Submission completed successfully."
+
+            # =========================
+            # GET AGENT PROMPT STRATEGY
+            # =========================
+
+            prompt_config = SUMMARY_PROMPTS.get(
+                agent_type,
+                SUMMARY_PROMPTS["default"]
+            )
+
+            # =========================
+            # BUILD PROMPT
+            # =========================
+
+            prompt = f"""
+    Agent Name: {agent_name}
+
+    Instruction:
+    {prompt_config["instruction"]}
+
+    Structured Data:
+    {json.dumps(cleaned_data, indent=2)}
+
+    STRICT RULES:
+    - Return ONLY the final summary
+    - No introductions
+    - No headings
+    - No bullet points
+    - No JSON
+    - No field names repetition
+    - No placeholder text
+    - Sound natural and professional
+    - Keep response between 2-5 sentences
+    """
 
             provider = GroqProvider()
 
             response = await provider.chat(
                 model=self.model,
                 messages=[
-                    {
-                        "role": "system",
-                        "content": "You convert structured data into clean human summaries."
-                    },
-                    {
-                        "role": "user",
-                        "content": prompt
-                    }
+                    ChatMessage(
+                        role="system",
+                        content=prompt_config["system"]
+                    ),
+                    ChatMessage(
+                        role="user",
+                        content=prompt
+                    )
                 ],
-                temperature=0.3,
-                max_tokens=300
+                temperature=0.2,
+                max_tokens=180
             )
 
-            if not response or not getattr(response, "content", None):
-                raise ValueError("Empty summary response from Groq")
+            if not response or not response.content:
+                raise ValueError("Empty summary response")
 
-            return response.content.strip()
+            summary = response.content.strip()
 
-        except Exception as e:
-            logger.error(f"Summary generation failed: {str(e)}")
+            # =========================
+            # CLEAN COMMON AI PREFIXES
+            # =========================
+
+            cleanup_prefixes = [
+                "Here is",
+                "Here's",
+                "Summary:",
+                "Final Summary:",
+                "Below is",
+            ]
+
+            for prefix in cleanup_prefixes:
+                if summary.startswith(prefix):
+                    summary = summary.split("\n", 1)[-1].strip()
+
+            return summary
+
+        except Exception:
+            logger.exception("Summary generation failed")
             raise
-        
+
     async def _ai_extract(
         self,
         user_message: str,

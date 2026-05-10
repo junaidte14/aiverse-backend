@@ -39,13 +39,13 @@ class GroqProvider(BaseAIProvider):
         self.provider_name = "groq"
         self.base_url = "https://api.groq.com/openai/v1"
 
-        if not api_key:
+        if not self.api_key:
             raise ValueError("Groq API key is required")
 
         self.client = httpx.AsyncClient(
             timeout=60.0,
             headers={
-                "Authorization": f"Bearer {api_key}",
+                "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
             },
         )

@@ -560,6 +560,7 @@ class AgentService:
 
             try:
                 summary = await self.ai_extractor.generate_summary(
+                    agent_type=agent.agent_type,
                     agent_name=agent.name,
                     collected_data=collected_data
                 )
