@@ -21,8 +21,8 @@ class Settings(BaseSettings):
     """
 
     # Application
-    APP_NAME: str = "AIVerse Backend"
-    APP_VERSION: str = "0.5.0"
+    APP_NAME: str = "iVersana Backend"
+    APP_VERSION: str = "1.5.0"
     DEBUG: bool = False
     ENVIRONMENT: str = "production"
     SHOW_ADMIN: bool = False

@@ -141,6 +141,8 @@ class AIValueExtractor:
 
         try:
 
+            import json
+
             from app.services.agents.summary_prompts import SUMMARY_PROMPTS
             from app.services.ai.groq_provider import GroqProvider
             from app.services.ai.base_provider import ChatMessage
@@ -227,7 +229,45 @@ class AIValueExtractor:
                 if summary.startswith(prefix):
                     summary = summary.split("\n", 1)[-1].strip()
 
-            return summary
+            # =========================
+            # FORMAT COLLECTED DATA
+            # =========================
+
+            formatted_items = []
+
+            for key, value in cleaned_data.items():
+
+                if value in [None, "", [], {}]:
+                    continue
+
+                # Convert snake_case to readable labels
+                label = key.replace("_", " ").title()
+
+                # Handle lists
+                if isinstance(value, list):
+                    value = ", ".join(str(v) for v in value)
+
+                # Handle nested dicts
+                elif isinstance(value, dict):
+                    value = ", ".join(
+                        f"{k}: {v}" for k, v in value.items()
+                    )
+
+                formatted_items.append(f"{label}: {value}")
+
+            collected_info = "\n".join(formatted_items)
+
+            # =========================
+            # FINAL RESPONSE
+            # =========================
+
+            final_response = (
+                f"{summary}\n\n"
+                f"Collected Information:\n"
+                f"{collected_info}"
+            )
+
+            return final_response
 
         except Exception:
             logger.exception("Summary generation failed")
@@ -241,67 +281,201 @@ class AIValueExtractor:
         validation: Optional[Dict[str, Any]] = None
     ) -> Optional[Any]:
         """
-        Use AI to extract value from natural language
-        
-        This is a fallback for complex extractions
+        AI-assisted structured extraction with validation-safe handling.
         """
-        # Build extraction prompt
-        system_prompt = f"""You are a data extraction assistant. Extract the {field_name} from the user's message.
 
-Field type: {field_type}
-{f"Validation rules: {json.dumps(validation)}" if validation else ""}
+        import json
+        import re
 
-Rules:
-1. Extract ONLY the requested value
-2. Return in the exact format needed
-3. If the value is not in the message, return "NOT_FOUND"
-4. Do not include any explanation, just the extracted value
+        validation = validation or {}
 
-Examples:
-User: "My email is john@example.com"
-Response: john@example.com
-
-User: "You can call me at 555-1234"
-Response: (555) 123-4567
-
-User: "I want to order 3 pizzas"
-Response: 3"""
-
-        messages = [
-            ChatMessage(role="system", content=system_prompt),
-            ChatMessage(role="user", content=user_message)
-        ]
-        
         try:
-            # Use lightweight AI service (not requiring db/user)
+
+            # =========================
+            # NORMALIZE INPUT
+            # =========================
+
+            raw_message = str(user_message or "").strip()
+
+            if not raw_message:
+                return None
+
+            logger.info(
+                "AI extraction started | field=%s | type=%s | message=%s",
+                field_name,
+                field_type,
+                raw_message
+            )
+
+            # =========================
+            # FAST REGEX EXTRACTION
+            # =========================
+
+            if field_type == "email":
+
+                match = re.search(
+                    r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",
+                    raw_message
+                )
+
+                if match:
+                    return match.group(0)
+
+            elif field_type == "phone":
+
+                digits = re.sub(r"\D", "", raw_message)
+
+                if len(digits) >= 10:
+                    return digits
+
+            elif field_type == "number":
+                # Prevent extracting numbers from natural language
+                # like food orders, descriptions, sentences, etc.
+                if re.search(r"[a-zA-Z]", raw_message):
+
+                    logger.info(
+                        "Skipping numeric extraction due to mixed text | message=%s",
+                        raw_message
+                    )
+
+                    return None
+
+                cleaned = raw_message.replace(",", "").strip()
+
+                if re.fullmatch(r"-?\d+(\.\d+)?", cleaned):
+
+                    try:
+                        return float(cleaned)
+
+                    except ValueError:
+                        logger.warning(
+                            "Failed numeric conversion | value=%s",
+                            cleaned
+                        )
+                        return None
+
+                return None
+
+            # =========================
+            # TEXT FIELDS
+            # =========================
+
+            if field_type in [
+                "text",
+                "textarea",
+                "message",
+                "description",
+                "notes",
+                "order"
+            ]:
+                return raw_message
+
+            # =========================
+            # AI FALLBACK
+            # =========================
+
             from app.services.ai.groq_provider import GroqProvider
-            
+            from app.services.ai.base_provider import ChatMessage
+
+            system_prompt = f"""
+    You are a strict structured data extraction engine.
+
+    Your task:
+    Extract the value for the field: "{field_name}"
+
+    Field Type:
+    {field_type}
+
+    Validation Rules:
+    {json.dumps(validation, indent=2)}
+
+    STRICT RULES:
+    1. Return ONLY the extracted value
+    2. Never explain anything
+    3. Never add labels
+    4. Never return sentences unless field type is text
+    5. If value does not exist return exactly: NOT_FOUND
+    6. Preserve original formatting when possible
+    7. Do not guess or hallucinate values
+    8. For text/order/message fields return the FULL relevant text
+    9. For number fields return ONLY a valid numeric value
+    """
+
+            messages = [
+                ChatMessage(
+                    role="system",
+                    content=system_prompt
+                ),
+                ChatMessage(
+                    role="user",
+                    content=raw_message
+                )
+            ]
+
             provider = GroqProvider()
+
             response = await provider.chat(
                 model=self.model,
                 messages=messages,
-                temperature=0.1,
-                max_tokens=100
+                temperature=0.0,
+                max_tokens=80
             )
 
             if not response or not getattr(response, "content", None):
-                logger.error("AI extraction returned empty response")
+                logger.warning("AI extraction returned empty response")
                 return None
 
-            extracted = response.content.strip() if response.content else ""
-            
-            if extracted == "NOT_FOUND" or not extracted:
+            extracted = response.content.strip()
+
+            logger.info(
+                "AI extracted value | field=%s | extracted=%s",
+                field_name,
+                extracted
+            )
+
+            # =========================
+            # EMPTY / NOT FOUND
+            # =========================
+
+            if (
+                not extracted
+                or extracted.upper() == "NOT_FOUND"
+            ):
                 return None
-            
-            # Type conversion
+
+            # =========================
+            # NORMALIZATION
+            # =========================
+
+            extracted = extracted.strip()
+
+            # Remove accidental quotes
+            extracted = extracted.strip('"').strip("'")
+
+            # =========================
+            # TYPE CONVERSION
+            # =========================
+
             if field_type == "number":
+
                 try:
                     return float(extracted)
                 except ValueError:
+                    logger.warning(
+                        "Invalid numeric extraction: %s",
+                        extracted
+                    )
                     return None
-            
+
+            if field_type == "phone":
+                return re.sub(r"\D", "", extracted)
+
             return extracted
-            
+
         except Exception as e:
-            logger.error(f"AI extraction failed: {str(e)}")
+            logger.exception(
+                "AI extraction failed | field=%s | error=%s",
+                field_name,
+                str(e)
+            )
             return None

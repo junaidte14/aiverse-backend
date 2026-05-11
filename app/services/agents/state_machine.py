@@ -71,53 +71,141 @@ class AgentStateMachine:
         return self.steps.get(self.current_step_id)
     
     def process_user_input(
-        self, 
-        user_input: str, 
+        self,
+        user_input: str,
         ai_extracted_value: Optional[Any] = None
     ) -> tuple[StepResult, Optional[str]]:
         """
-        Process user input for current step
-        
-        Args:
-            user_input: Raw user input
-            ai_extracted_value: AI-extracted structured value
-            
-        Returns:
-            (result, error_message)
+        Process user input for current workflow step
         """
+
         step = self.get_current_step()
 
         if step is None:
-            logger.error("process_user_input: step is None (invalid workflow state)")
+            logger.error(
+                "process_user_input: current step is None"
+            )
             return StepResult.FAILED, "Workflow configuration error"
 
         field = step.get("field")
+
         if not field:
-            logger.error(f"Step missing 'field': {step}")
-            return StepResult.FAILED, "Invalid step configuration"
-        
-        # Use AI-extracted value if available and step has ai_extract enabled
-        value = ai_extracted_value if (step.get("ai_extract") and ai_extracted_value) else user_input
-        
-        # Validate
-        is_valid, error = self._validate_value(value, step)
-        
+            logger.error(
+                "Step missing required 'field': %s",
+                step
+            )
+            return StepResult.FAILED, "Invalid workflow step"
+
+        field_type = step.get("field_type", "text")
+
+        # ==========================================
+        # NORMALIZE RAW INPUT
+        # ==========================================
+
+        normalized_user_input = (
+            str(user_input).strip()
+            if user_input is not None
+            else ""
+        )
+
+        # ==========================================
+        # SELECT FINAL VALUE
+        # ==========================================
+
+        value = None
+
+        # Use AI extracted value only if explicitly enabled
+        if step.get("ai_extract", True):
+
+            # IMPORTANT:
+            # Allow valid falsy values like 0 or 0.0
+            if ai_extracted_value is not None:
+                value = ai_extracted_value
+
+        # Fallback to raw user input
+        if value is None:
+            value = normalized_user_input
+
+        # ==========================================
+        # FINAL NORMALIZATION
+        # ==========================================
+
+        if isinstance(value, str):
+            value = value.strip()
+
+        logger.info(
+            "PROCESS INPUT | step=%s | field=%s | field_type=%s | raw_input=%s | ai_value=%s | final_value=%s",
+            step.get("id"),
+            field,
+            field_type,
+            normalized_user_input,
+            ai_extracted_value,
+            value
+        )
+
+        # ==========================================
+        # VALIDATION
+        # ==========================================
+
+        is_valid, error = self._validate_value(
+            value,
+            step
+        )
+
         if not is_valid:
-            # Increment retry count
-            self.retry_counts[step["id"]] = self.retry_counts.get(step["id"], 0) + 1
-            
-            if self.retry_counts[step["id"]] >= 3:
-                return StepResult.FAILED, f"Too many retries: {error}"
-            
+
+            retry_count = (
+                self.retry_counts.get(step["id"], 0) + 1
+            )
+
+            self.retry_counts[step["id"]] = retry_count
+
+            logger.warning(
+                "Validation failed | step=%s | retry=%s | error=%s | value=%s",
+                step["id"],
+                retry_count,
+                error,
+                value
+            )
+
+            if retry_count >= 3:
+
+                return (
+                    StepResult.FAILED,
+                    f"Too many retries: {error}"
+                )
+
             return StepResult.RETRY, error
-        
-        # Store value
-        self.collected_data[step["field"]] = value
-        
-        # Move to next step
-        next_step_id = self._determine_next_step(step, value)
-        
+
+        # ==========================================
+        # STORE VALUE
+        # ==========================================
+
+        self.collected_data[field] = value
+
+        logger.info(
+            "Stored collected data | field=%s | value=%s",
+            field,
+            value
+        )
+
+        # ==========================================
+        # DETERMINE NEXT STEP
+        # ==========================================
+
+        next_step_id = self._determine_next_step(
+            step,
+            value
+        )
+
         self.current_step_id = next_step_id
+
+        logger.info(
+            "Transitioning workflow | current=%s | next=%s",
+            step["id"],
+            next_step_id
+        )
+
         return StepResult.SUCCESS, None
     
     def _validate_value(self, value: Any, step: Dict[str, Any]) -> tuple[bool, Optional[str]]:
@@ -161,12 +249,36 @@ class AgentStateMachine:
             except ValueError:
                 return False, "Please provide a valid number"
 
-        if isinstance(value, str):
-            if validation.get("min_length") and len(value) < validation["min_length"]:
-                return False, f"Must be at least {validation['min_length']} characters"
+        # Normalize string values
+        normalized_value = str(value).strip() if value is not None else ""
+        logger.info(
+            "Validation value=%s type=%s",
+            value,
+            type(value)
+        )
+        # Required check
+        if step.get("required") and not normalized_value:
+            return False, "This field is required"
 
-            if validation.get("max_length") and len(value) > validation["max_length"]:
-                return False, f"Must be at most {validation['max_length']} characters"
+        if isinstance(value, (str, int, float)):
+
+            if (
+                validation.get("min_length") is not None
+                and len(normalized_value) < validation["min_length"]
+            ):
+                return False, (
+                    f"Must be at least "
+                    f"{validation['min_length']} characters"
+                )
+
+            if (
+                validation.get("max_length") is not None
+                and len(normalized_value) > validation["max_length"]
+            ):
+                return False, (
+                    f"Must be at most "
+                    f"{validation['max_length']} characters"
+                )
 
         if validation.get("pattern"):
             if not re.match(validation["pattern"], str(value)):
