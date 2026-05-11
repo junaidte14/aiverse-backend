@@ -10,6 +10,8 @@ __pycache__
 dist
 build
 venv/
+data/
+logs/
 ENV/
 
 # IDEs

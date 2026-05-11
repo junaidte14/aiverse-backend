@@ -14,7 +14,7 @@ from app.services.ai.base_provider import (
     ModelInfo,
 )
 from app.utils.logger import logger
-
+from app.core.config import settings
 
 class GroqProvider(BaseAIProvider):
     """
@@ -32,18 +32,20 @@ class GroqProvider(BaseAIProvider):
         "gemma-7b-it": {"input": 0.00007, "output": 0.00007},
     }
 
-    def __init__(self, api_key: str, **kwargs):
-        super().__init__(api_key, **kwargs)
+    def __init__(self, api_key: str | None = None, **kwargs):
+        self.api_key = api_key or settings.GROQ_API_KEY
+        super().__init__(self.api_key, **kwargs)
+
         self.provider_name = "groq"
         self.base_url = "https://api.groq.com/openai/v1"
 
-        if not api_key:
+        if not self.api_key:
             raise ValueError("Groq API key is required")
 
         self.client = httpx.AsyncClient(
             timeout=60.0,
             headers={
-                "Authorization": f"Bearer {api_key}",
+                "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
             },
         )

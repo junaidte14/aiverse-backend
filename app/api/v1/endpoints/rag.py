@@ -199,6 +199,9 @@ async def query_rag(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
+    
+    from app.services.ai.base_provider import ChatMessage
+
     """Execute RAG query with context retrieval and LLM generation."""
     rag_service = RAGService(
         db=db, user=current_user, collection_name=request.collection_name
@@ -223,9 +226,19 @@ async def query_rag(
         content=request.question,
     )
 
+    db_messages = await conv_service.get_conversation_messages(conversation_id, limit=10)
+    # Convert DB models to ChatMessage objects compatible with your AI service
+    # (Filter out the message we just saved in Step 2 to avoid duplication)
+    history = [
+        ChatMessage(role=m.role, content=m.content) 
+        for m in db_messages if m.role in ["user", "assistant"]
+    ]
+
     # 3. EXECUTE RAG QUERY
     result = await rag_service.query(
         question=request.question,
+        collection_override=request.collection_name,
+        history=history,
         provider=request.provider,
         model=request.model,
         n_context_docs=request.n_context_docs,

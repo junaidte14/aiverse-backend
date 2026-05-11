@@ -13,6 +13,7 @@ from app.api.v1.endpoints import (
     ai_multi,
     admin,
     rag,
+    agents
 )
 
 # Create main v1 router
@@ -26,3 +27,4 @@ api_router.include_router(conversations.router)
 api_router.include_router(ai_multi.router)
 api_router.include_router(rag.router)
 api_router.include_router(admin.router)
+api_router.include_router(agents.router)

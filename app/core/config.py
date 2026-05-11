@@ -21,8 +21,8 @@ class Settings(BaseSettings):
     """
 
     # Application
-    APP_NAME: str = "AIVerse Backend"
-    APP_VERSION: str = "0.5.0"
+    APP_NAME: str = "iVersana Backend"
+    APP_VERSION: str = "1.5.0"
     DEBUG: bool = False
     ENVIRONMENT: str = "production"
     SHOW_ADMIN: bool = False
@@ -101,6 +101,9 @@ class Settings(BaseSettings):
     SMTP_PASSWORD: str = ""
     EMAILS_FROM_EMAIL: str = "noreply@aiverse.com"
     EMAILS_FROM_NAME: str = "AIVerse"
+
+    HF_TOKEN: str = None
+    GITHUB_TOKEN: str = None
 
     # Pydantic Settings Configuration
     model_config = SettingsConfigDict(
